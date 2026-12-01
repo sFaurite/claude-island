@@ -73,33 +73,33 @@ const CACHE_VERSION = 3;
 // Le bloc entre les balises est réécrit chaque semaine par maj-tarifs.mjs
 // (LaunchAgent com.claude.tarifs-hebdo) : ne pas l'éditer à la main.
 // <tarifs>
-const PRICING_SOURCE = 'platform.claude.com/docs/en/about-claude/pricing (2026-11-13)';
-const USD_TO_EUR = 0.88;
-const USD_TO_EUR_SOURCE = 'moyenne BCE du 2026-08-13 au 2026-11-12 (0.8782, 66 cotations)';
+const PRICING_SOURCE = 'platform.claude.com/docs/en/about-claude/pricing (2026-11-30)';
+const USD_TO_EUR = 0.89;
+const USD_TO_EUR_SOURCE = 'moyenne BCE du 2026-08-31 au 2026-11-27 (0.8874, 65 cotations)';
 const WEB_SEARCH_USD = 10 / 1000;
 const PRICING = [
-  ['mythos-5-2', { input: 8, write5m: 10, write1h: 16, read: 0.2, output: 40 }],
   ['mythos-5-1', { input: 10, write5m: 12.5, write1h: 20, read: 0.25, output: 50 }],
-  ['sonnet-5-5', { input: 2, write5m: 2.5, write1h: 4, read: 0.1, output: 10 }],
-  ['sonnet-4-6', { input: 3, write5m: 3.75, write1h: 6, read: 0.3, output: 15 }],
+  ['mythos-5-2', { input: 8, write5m: 10, write1h: 16, read: 0.2, output: 40 }],
   ['sonnet-4-5', { input: 3, write5m: 3.75, write1h: 6, read: 0.3, output: 15 }],
-  ['fable-5-2', { input: 8, write5m: 10, write1h: 16, read: 0.2, output: 40 }],
+  ['sonnet-4-6', { input: 3, write5m: 3.75, write1h: 6, read: 0.3, output: 15 }],
+  ['sonnet-5-5', { input: 2, write5m: 2.5, write1h: 4, read: 0.1, output: 10 }],
   ['fable-5-1', { input: 10, write5m: 12.5, write1h: 20, read: 0.25, output: 50 }],
-  ['haiku-5-5', { input: 0.1, write5m: 0.125, write1h: 0.2, read: 0.01, output: 0.5, long: { above: 100000, input: 0.5, write5m: 0.625, write1h: 1, read: 0.05, output: 2.5 } }],
-  ['haiku-4-5', { input: 1, write5m: 1.25, write1h: 2, read: 0.1, output: 5 }],
+  ['fable-5-2', { input: 8, write5m: 10, write1h: 16, read: 0.2, output: 40 }],
   ['haiku-3-5', { input: 0.8, write5m: 1, write1h: 1.6, read: 0.08, output: 4 }],
+  ['haiku-4-5', { input: 1, write5m: 1.25, write1h: 2, read: 0.1, output: 5 }],
+  ['haiku-5-5', { input: 0.1, write5m: 0.125, write1h: 0.2, read: 0.01, output: 0.5, long: { above: 100000, input: 0.5, write5m: 0.625, write1h: 1, read: 0.05, output: 2.5 } }],
   ['mythos-5', { input: 10, write5m: 12.5, write1h: 20, read: 1, output: 50 }],
-  ['opus-5-5', { input: 4, write5m: 5, write1h: 8, read: 0.2, output: 20 }],
-  ['opus-4-8', { input: 5, write5m: 6.25, write1h: 10, read: 0.5, output: 25 }],
-  ['opus-4-7', { input: 5, write5m: 6.25, write1h: 10, read: 0.5, output: 25 }],
-  ['opus-4-6', { input: 5, write5m: 6.25, write1h: 10, read: 0.5, output: 25 }],
-  ['opus-4-5', { input: 5, write5m: 6.25, write1h: 10, read: 0.5, output: 25 }],
   ['opus-4-1', { input: 15, write5m: 18.75, write1h: 30, read: 1.5, output: 75 }],
-  ['fable-5', { input: 10, write5m: 12.5, write1h: 20, read: 1, output: 50 }],
-  ['sonnet-5', { input: 2, write5m: 2.5, write1h: 4, read: 0.2, output: 10 }],
+  ['opus-4-5', { input: 5, write5m: 6.25, write1h: 10, read: 0.5, output: 25 }],
+  ['opus-4-6', { input: 5, write5m: 6.25, write1h: 10, read: 0.5, output: 25 }],
+  ['opus-4-7', { input: 5, write5m: 6.25, write1h: 10, read: 0.5, output: 25 }],
+  ['opus-4-8', { input: 5, write5m: 6.25, write1h: 10, read: 0.5, output: 25 }],
+  ['opus-5-5', { input: 4, write5m: 5, write1h: 8, read: 0.2, output: 20 }],
   ['sonnet-4', { input: 3, write5m: 3.75, write1h: 6, read: 0.3, output: 15 }],
-  ['opus-5', { input: 5, write5m: 6.25, write1h: 10, read: 0.5, output: 25 }],
+  ['sonnet-5', { input: 2, write5m: 2.5, write1h: 4, read: 0.2, output: 10 }],
+  ['fable-5', { input: 10, write5m: 12.5, write1h: 20, read: 1, output: 50 }],
   ['opus-4', { input: 15, write5m: 18.75, write1h: 30, read: 1.5, output: 75 }],
+  ['opus-5', { input: 5, write5m: 6.25, write1h: 10, read: 0.5, output: 25 }],
 ];
 // </tarifs>
 const unpricedModels = new Set();
