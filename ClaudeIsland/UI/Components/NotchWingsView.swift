@@ -169,6 +169,8 @@ struct NotchWingsView: View {
     @AppStorage("allTimeModelHidden") private var modelHiddenRaw: String = ""
     /// Record : jour au plus de tokens (false) ou au coût API le plus élevé (true).
     @AppStorage("recordByCost") private var recordByCost: Bool = false
+    /// En-tête du tableau de projection survolé (bulle d'aide).
+    @State private var hoveredProjectionHeader: Int?
     @AppStorage("wingsElements") private var wingsElementsData: Data = {
         (try? JSONEncoder().encode(WingElement.defaultElements)) ?? Data()
     }()
@@ -729,6 +731,7 @@ struct NotchWingsView: View {
             }
 
             workdayProjection(st.workdayCostAverages, monthly: monthly)
+                .zIndex(1) // la bulle d'aide des en-têtes passe au-dessus du graphe
 
             if monthly {
                 if !st.monthlyCosts.isEmpty {
@@ -755,13 +758,14 @@ struct NotchWingsView: View {
                 Text(monthly ? "Projection — par mois d'ETP (200 j/an)" : "Projection — par jour ouvré actif")
                     .font(boldFont).foregroundColor(.white.opacity(0.6))
                     .padding(.bottom, 1)
+                let headers = projectionHeaders(monthly: monthly)
                 HStack(spacing: 0) {
-                    Text("Période").frame(maxWidth: .infinity, alignment: .leading)
-                    Text(monthly ? "€/mois ETP" : "€/j ouvré").frame(maxWidth: .infinity, alignment: .trailing)
-                    Text("ETP/an").frame(maxWidth: .infinity, alignment: .trailing)
-                    Text("Jours").frame(maxWidth: .infinity, alignment: .trailing)
+                    ForEach(headers.indices, id: \.self) { index in
+                        projectionHeader(headers[index], index: index, leading: index == 0)
+                    }
                 }
-                .font(smallFont).foregroundColor(.white.opacity(0.35))
+                .font(smallFont)
+                .zIndex(1) // la bulle passe au-dessus des lignes
                 ForEach(averages.indices, id: \.self) { index in
                     let avg = averages[index]
                     HStack(spacing: 0) {
@@ -772,6 +776,8 @@ struct NotchWingsView: View {
                             .foregroundColor(.white.opacity(0.7))
                         Text(formatEuros(avg.perFTEYearUSD)).frame(maxWidth: .infinity, alignment: .trailing)
                             .foregroundColor(TerminalColors.amber.opacity(0.8))
+                        Text(formatEuros(avg.perRealYearUSD)).frame(maxWidth: .infinity, alignment: .trailing)
+                            .foregroundColor(TerminalColors.amber.opacity(0.5))
                         Text("\(avg.workdays)").frame(maxWidth: .infinity, alignment: .trailing)
                             .foregroundColor(.white.opacity(0.35))
                     }
@@ -779,6 +785,64 @@ struct NotchWingsView: View {
                 }
             }
         }
+    }
+
+    /// En-têtes du tableau de projection et explication affichée au survol.
+    private func projectionHeaders(monthly: Bool) -> [(title: String, help: String)] {
+        [
+            ("Période", "Fenêtre glissante jusqu'à hier : la journée en cours, incomplète, est exclue."),
+            monthly
+                ? ("€/mois ETP", "Coût par jour ouvré × 200 j ÷ 12 : le coût d'un mois d'ETP.")
+                : ("€/j ouvré", "Coût de la période, week-ends compris, ÷ jours ouvrés actifs. Le travail du week-end est réparti sur la semaine."),
+            ("ETP/an", "€/j ouvré × 200 jours travaillés par an : le coût d'un équivalent temps plein."),
+            ("Réel/an", "Coût de la période ÷ jours calendaires × 365 : ce qu'on paie vraiment au rythme actuel, week-ends, congés et jours sans activité compris."),
+            ("Jours", "Jours ouvrés (lun–ven) avec activité dans la période : le diviseur du €/j ouvré."),
+        ]
+    }
+
+    /// En-tête de colonne qui s'éclaire au survol et affiche une bulle d'aide
+    /// sous lui, ancrée sur son bord (gauche pour la 1re colonne, droit sinon).
+    private func projectionHeader(_ header: (title: String, help: String), index: Int, leading: Bool) -> some View {
+        let hovered = hoveredProjectionHeader == index
+        return Text(header.title)
+            .foregroundColor(.white.opacity(hovered ? 0.75 : 0.35))
+            .underline(hovered, pattern: .dot, color: .white.opacity(0.3))
+            .frame(maxWidth: .infinity, alignment: leading ? .leading : .trailing)
+            .contentShape(Rectangle())
+            .onHover { inside in
+                if inside { hoveredProjectionHeader = index }
+                else if hoveredProjectionHeader == index { hoveredProjectionHeader = nil }
+            }
+            .overlay(alignment: leading ? .topLeading : .topTrailing) {
+                if hovered {
+                    projectionTooltip(header.title, header.help)
+                        .offset(y: fontSize + 6)
+                        .transition(.opacity.combined(with: .offset(y: -3)))
+                        .allowsHitTesting(false)
+                }
+            }
+            .animation(.easeOut(duration: 0.12), value: hovered)
+    }
+
+    private func projectionTooltip(_ title: String, _ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(boldFont).foregroundColor(TerminalColors.amber.opacity(0.85))
+            Text(text)
+                .font(smallFont).foregroundColor(.white.opacity(0.7))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .frame(width: 210, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 5)
+                .fill(Color(white: 0.09))
+                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(.white.opacity(0.14), lineWidth: 1))
+                .shadow(color: .black.opacity(0.6), radius: 6, y: 2)
+        )
+        .compositingGroup()
+        .fixedSize()
     }
 
     // MARK: - Vue Modèles

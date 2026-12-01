@@ -30,10 +30,14 @@ struct WorkdayCostAverage: Sendable {
     let label: String         // "Total", "90 j", "30 j"
     let perWorkdayUSD: Double
     let workdays: Int         // jours lun–ven avec activité dans la période
+    /// Coût moyen par jour calendaire (week-ends, congés et jours sans activité compris).
+    let perCalendarDayUSD: Double
 
     /// Jours travaillés par an retenus pour un ETP.
     static let workdaysPerFTE = 200.0
     var perFTEYearUSD: Double { perWorkdayUSD * Self.workdaysPerFTE }
+    /// Coût annuel réel au rythme de la période : jours calendaires × 365.
+    var perRealYearUSD: Double { perCalendarDayUSD * 365 }
 }
 
 /// Un point du graphe de tendance : moyennes €/jour ouvré actif sur les
@@ -317,8 +321,15 @@ extension StatsReader {
         calendar.timeZone = TimeZone(identifier: "UTC")!
         guard let todayDate = utcDateFormatter.date(from: today) else { return [] }
 
+        // Premier jour d'activité : borne basse des jours calendaires (« Total »,
+        // ou fenêtre plus longue que l'historique).
+        let firstDate = costByDate.filter { $0.value > 0 && $0.key < today }.keys.min()
+            .flatMap { utcDateFormatter.date(from: $0) }
+
         func average(label: String, days: Int?) -> WorkdayCostAverage {
             let from = days.flatMap { calendar.date(byAdding: .day, value: -$0, to: todayDate) }
+            let start = [from, firstDate].compactMap { $0 }.max() ?? todayDate
+            let calendarDays = max(calendar.dateComponents([.day], from: start, to: todayDate).day ?? 0, 0)
             var cost = 0.0
             var workdays = 0
             for (key, usd) in costByDate where key < today {
@@ -328,7 +339,8 @@ extension StatsReader {
                 if usd > 0, !calendar.isDateInWeekend(date) { workdays += 1 }
             }
             return WorkdayCostAverage(label: label, perWorkdayUSD: workdays > 0 ? cost / Double(workdays) : 0,
-                                      workdays: workdays)
+                                      workdays: workdays,
+                                      perCalendarDayUSD: calendarDays > 0 ? cost / Double(calendarDays) : 0)
         }
         return [average(label: "Total", days: nil), average(label: "90 j", days: 90), average(label: "30 j", days: 30)]
     }
