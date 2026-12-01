@@ -164,7 +164,9 @@ struct NotchView: View {
             if menuBarDetector.isMenuBarHidden && showWingsInFullscreen {
                 NotchWingsView(
                     rateLimits: wingsController.rateLimits,
+                    otherLimits: wingsController.otherLimits,
                     stats: wingsController.stats,
+                    statsByAccount: wingsController.statsByAccount,
                     notchWidth: closedContentWidth,
                     height: closedNotchSize.height,
                     tick: wingsController.tick,

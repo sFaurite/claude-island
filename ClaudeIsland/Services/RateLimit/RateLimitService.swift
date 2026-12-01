@@ -21,18 +21,26 @@ struct RateLimitData: Sendable, Codable {
     var fableUtilization: Double?      // 0.0–1.0
     var fableReset: Date?
     let fetchedAt: Date
+    /// Quota factice (`comptes demo on`) : jamais relevé auprès d'Anthropic.
+    var demo: Bool? = nil
 }
 
 actor RateLimitService {
-    static let shared = RateLimitService()
+    /// Compte principal (premier de ~/.config/claude-comptes/comptes.json, ~/.claude par défaut).
+    static let shared = RateLimitService(account: ClaudeAccount.all[0])
+    /// Comptes supplémentaires, un service (cache, jeton, cooldown) chacun.
+    static let others: [RateLimitService] = ClaudeAccount.all.dropFirst().map { RateLimitService(account: $0) }
+    static var all: [RateLimitService] { [shared] + others }
+
     private static let logger = Logger(subsystem: "com.claudeisland", category: "RateLimitService")
+
+    nonisolated let account: ClaudeAccount
 
     /// Cache token OAuth en mémoire (évite la lecture keychain à chaque refresh)
     private var cachedToken: String?
 
-    /// Chemin du cache disque
-    static let cacheURL: URL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".claude/rate-limit-cache.json")
+    /// Chemin du cache disque (~/.claude/rate-limit-cache.json pour le compte principal)
+    nonisolated var cacheURL: URL { account.cacheURL }
 
     /// Relevé en cours : les appels concurrents (ex. AppDelegate + ailes au
     /// démarrage) partagent la même requête au lieu d'en lancer deux.
@@ -56,7 +64,9 @@ actor RateLimitService {
     /// Plafond de `Retry-After`, pour qu'un en-tête aberrant ne fige pas le relevé.
     private static let maxRetryAfter: TimeInterval = 6 * 3600
 
-    private init() {}
+    private init(account: ClaudeAccount) {
+        self.account = account
+    }
 
     /// Délai avant la prochaine tentative après `consecutive429s` refus d'affilée (≥ 1).
     /// `Retry-After` prime sur le palier quand il demande d'attendre plus longtemps.
@@ -78,6 +88,16 @@ actor RateLimitService {
     }
 
     func fetch() async throws -> RateLimitData {
+        if account.isDemo() {
+            let data = Self.demoData()
+            lastSuccess = data
+            saveToDisk(data)
+            return data
+        }
+        if lastSuccess?.demo == true {
+            // Démo coupée : on oublie le quota factice et on relève pour de vrai.
+            lastSuccess = nil
+        }
         if let last = lastSuccess, Date().timeIntervalSince(last.fetchedAt) < Self.minInterval {
             return last
         }
@@ -158,7 +178,7 @@ actor RateLimitService {
     private func readOAuthToken() async throws -> String {
         let result = await ProcessExecutor.shared.runWithResult(
             "/usr/bin/security",
-            arguments: ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
+            arguments: ["find-generic-password", "-s", account.keychainService, "-w"]
         )
 
         switch result {
@@ -296,20 +316,40 @@ actor RateLimitService {
         return f
     }()
 
+    // MARK: - Démo
+
+    /// Quota factice stable : 7 j à 14 %, Fable à 21 %, reset dans 4 j 9 h à compter
+    /// de minuit (la pastille ne « saute » pas d'un relevé à l'autre).
+    static func demoData(now: Date = Date()) -> RateLimitData {
+        let reset = Calendar.current.startOfDay(for: now).addingTimeInterval(4 * 86400 + 9 * 3600)
+        return RateLimitData(
+            fiveHourUtilization: nil,
+            fiveHourReset: nil,
+            sevenDayUtilization: 0.14,
+            sevenDayReset: reset,
+            overageUtilization: 0,
+            fableUtilization: 0.21,
+            fableReset: reset,
+            fetchedAt: now,
+            demo: true
+        )
+    }
+
     // MARK: - Disk Cache
 
     private func saveToDisk(_ data: RateLimitData) {
         do {
+            try FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             let encoded = try JSONEncoder().encode(data)
-            try encoded.write(to: Self.cacheURL, options: .atomic)
+            try encoded.write(to: cacheURL, options: .atomic)
         } catch {
             Self.logger.warning("Failed to save rate limit cache: \(error.localizedDescription)")
         }
     }
 
     /// Chargement du cache — nonisolated static pour appel synchrone depuis init()
-    nonisolated static func loadFromDisk() -> RateLimitData? {
-        guard let data = try? Data(contentsOf: cacheURL),
+    nonisolated static func loadFromDisk(account: ClaudeAccount = ClaudeAccount.all[0]) -> RateLimitData? {
+        guard let data = try? Data(contentsOf: account.cacheURL),
               let cached = try? JSONDecoder().decode(RateLimitData.self, from: data) else {
             return nil
         }

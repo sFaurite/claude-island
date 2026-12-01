@@ -67,10 +67,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             )
         }
 
-        Task { _ = try? await RateLimitService.shared.fetch() }
+        // Tous les comptes déclarés (~/.config/claude-comptes/comptes.json) : le
+        // launcher lit leurs caches pour choisir le compte le moins utilisé.
+        for service in RateLimitService.all {
+            Task { _ = try? await service.fetch() }
+        }
         rateLimitRefreshTimer?.invalidate()
         let timer = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { _ in
-            Task { _ = try? await RateLimitService.shared.fetch() }
+            for service in RateLimitService.all {
+                Task { _ = try? await service.fetch() }
+            }
         }
         timer.tolerance = 60
         rateLimitRefreshTimer = timer

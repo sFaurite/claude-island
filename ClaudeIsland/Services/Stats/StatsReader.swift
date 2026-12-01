@@ -104,6 +104,12 @@ struct DailyStats: Sendable {
     }
 }
 
+/// Statistiques tous comptes et par compte.
+struct StatsSet: Sendable {
+    let all: DailyStats?
+    let byAccount: [String: DailyStats]
+}
+
 struct StatsReader: Sendable {
     private static let logger = Logger(subsystem: "com.claudeisland", category: "StatsReader")
     private static let dateFormatter: DateFormatter = {
@@ -122,7 +128,12 @@ struct StatsReader: Sendable {
         return f
     }()
 
-    static func read() -> DailyStats? {
+    /// Statistiques tous comptes confondus (barre des ailes).
+    static func read() -> DailyStats? { readAll()?.all }
+
+    /// Tous comptes (`all`) et, quand plusieurs comptes sont déclarés, chaque compte
+    /// (`byAccount`, clé = id de compte) : panneaux étendus, sélecteur C / M / Σ.
+    static func readAll() -> StatsSet? {
         let path = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".claude/stats-cache.json")
 
@@ -137,6 +148,32 @@ struct StatsReader: Sendable {
         }
         if let rate = cache.pricing?.usdToEur, rate > 0 { ModelPricing.usdToEur = rate }
 
+        let live = TodayTokensCache.shared.today(pricing: cache.pricing ?? .empty)
+        let all = build(cache, liveTokens: live.tokens, liveCostUSD: live.costUSD)
+
+        var byAccount: [String: DailyStats] = [:]
+        if let slices = cache.byAccount, ClaudeAccount.all.count > 1 {
+            // Compteur live du jour ventilé par accountUuid ; inconnu → compte par défaut,
+            // comme dans refresh-claude-stats.mjs.
+            let idsByUuid = ClaudeAccount.accountIdsByUuid()
+            let defaultId = ClaudeAccount.all[0].id
+            var liveById: [String: TodayTokensCache.AccountToday] = [:]
+            for (uuid, part) in live.byAccountUuid {
+                let id = idsByUuid[uuid] ?? defaultId
+                liveById[id, default: .init()].tokens += part.tokens
+                liveById[id, default: .init()].costUSD += part.costUSD
+            }
+            for (id, slice) in slices {
+                let part = liveById[id] ?? .init()
+                if let stats = build(slice, liveTokens: part.tokens, liveCostUSD: part.costUSD) {
+                    byAccount[id] = stats
+                }
+            }
+        }
+        return StatsSet(all: all, byAccount: byAccount)
+    }
+
+    private static func build(_ cache: StatsCache, liveTokens: Int, liveCostUSD: Double) -> DailyStats? {
         let today = utcDateFormatter.string(from: Date())
 
         // Try today first, then fall back to most recent day
@@ -167,8 +204,7 @@ struct StatsReader: Sendable {
         }
         let allTimeCacheCost = cache.modelUsage.values.reduce(0) { $0 + ($1.costUSD ?? 0) }
 
-        let live = TodayTokensCache.shared.today(pricing: cache.pricing ?? .empty)
-        let liveTokens = live.tokens
+        let live = (tokens: liveTokens, costUSD: liveCostUSD)
 
         // Build token / cost lookup by date
         var tokensByDate: [String: Int] = [:]
@@ -417,7 +453,9 @@ private struct StatsCache: Codable {
     let modelUsage: [String: ModelUsageEntry]
     let totalSessions: Int
     let totalMessages: Int
-    let pricing: ModelPricing?    // absent avant le cache v3
+    let pricing: ModelPricing?    // absent avant le cache v3 (et dans les tranches par compte)
+    /// Même structure par compte (plusieurs comptes déclarés seulement).
+    let byAccount: [String: StatsCache]?
 }
 
 private struct DailyActivityEntry: Codable {

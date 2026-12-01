@@ -140,6 +140,35 @@ function usageCost(model, usage, outputTokens, outputOnly, day) {
   return usd * k / 1e6;
 }
 
+// ── Comptes (~/.config/claude-comptes/comptes.json) ───────────────
+// Chaque transcription contient des lignes `session-owner` portant l'accountUuid
+// du compte connecté ; tout ce qui suit dans le fichier lui est attribué (une
+// session reprise sur l'autre compte change donc de compte en cours de route).
+// Les sous-agents n'ont pas ces lignes : ils héritent du compte de leur session
+// parente au moment de leur premier message. Sans ligne session-owner (vieux
+// transcripts, miroir VM, Desktop, snapshot VM) : premier compte de la liste.
+// Un seul compte déclaré (ou pas de fichier) → pas de champ byAccount.
+const ACCOUNTS_FILE = join(homedir(), '.config', 'claude-comptes', 'comptes.json');
+
+function loadAccounts() {
+  let list;
+  try { list = JSON.parse(readFileSync(ACCOUNTS_FILE, 'utf-8')).comptes; } catch { return []; }
+  if (!Array.isArray(list)) return [];
+  return list.filter(a => a && typeof a.id === 'string').map(a => {
+    const dir = (a.dossier || '~/.claude').replace(/^~(?=$|\/)/, homedir());
+    // .claude.json : ~/.claude.json pour le dossier par défaut, sinon <dossier>/.claude.json
+    const isDefault = dir.replace(/\/+$/, '') === CLAUDE_DIR;
+    const globalConfig = isDefault ? join(homedir(), '.claude.json') : join(dir, '.claude.json');
+    let uuid = null;
+    try { uuid = JSON.parse(readFileSync(globalConfig, 'utf-8')).oauthAccount?.accountUuid || null; } catch {}
+    return { id: a.id, uuid };
+  });
+}
+const ACCOUNTS = loadAccounts();
+const DEFAULT_ACCOUNT = ACCOUNTS[0]?.id ?? null;
+const ACCOUNT_BY_UUID = new Map(ACCOUNTS.filter(a => a.uuid).map(a => [a.uuid, a.id]));
+const accountOf = uuid => (uuid && ACCOUNT_BY_UUID.get(uuid)) || DEFAULT_ACCOUNT;
+
 // ── Découverte des fichiers de session ─────────────────────────────
 
 function findSessionFiles() {
@@ -194,7 +223,8 @@ function slimEntry(e) {
   }
   return {
     type: e.type, timestamp: e.timestamp, sessionId: e.sessionId,
-    isSidechain: e.isSidechain, timeSavedMs: e.timeSavedMs, message
+    isSidechain: e.isSidechain, timeSavedMs: e.timeSavedMs, message,
+    accountUuid: e.type === 'session-owner' ? e.accountUuid : undefined,
   };
 }
 
@@ -235,16 +265,24 @@ function isMessage(entry) {
 
 // ── Calcul des statistiques (réplique de qyR / DuA combinés) ──────
 
+// Agrégats d'un périmètre (tous comptes, ou un compte).
+function newBucket() {
+  return {
+    dailyActivity: new Map(), dailyModelTokens: new Map(), hourCounts: new Map(),
+    modelUsage: {}, totalSessions: 0, totalMessages: 0,
+    firstSessionDate: null, longestSession: null,
+  };
+}
+
 function computeStats(files) {
-  const dailyActivity = new Map();
-  const dailyModelTokens = new Map();
-  const hourCounts = new Map();
-  const modelUsage = {};
-  let totalSessions = 0;
-  let totalMessages = 0;
+  const all = newBucket();
+  // Ventilation par compte : seulement si plusieurs comptes sont déclarés.
+  const perAccount = ACCOUNTS.length > 1 ? new Map(ACCOUNTS.map(a => [a.id, newBucket()])) : null;
+  const bucketsFor = acc => {
+    const b = perAccount?.get(acc);
+    return b ? [all, b] : [all];
+  };
   let totalSpeculationTimeSavedMs = 0;
-  let firstSessionDate = null;
-  let longestSession = null;
   // Dédup globale des blocs usage, partagée entre tous les fichiers du scan.
   // Une réponse de l'agent est écrite sur PLUSIEURS lignes JSONL partageant le
   // même message.id, sous deux formes :
@@ -264,18 +302,52 @@ function computeStats(files) {
   // Par jour, sur les transcripts scannés : input+output, écritures de cache
   // et coût — ratios servant à estimer au prorata le snapshot VM (sans cache).
   const dayProfile = new Map();
+  // Compte de chaque session principale au fil du temps : [{ from, account }],
+  // pour attribuer les sous-agents (fichiers sans ligne session-owner).
+  const sessionTimeline = new Map();
+  const accountAt = (sid, ts) => {
+    const tl = sessionTimeline.get(sid);
+    if (!tl) return DEFAULT_ACCOUNT;
+    let acc = tl[0].account;
+    for (const step of tl) { if (step.from <= ts) acc = step.account; else break; }
+    return acc;
+  };
+
+  // Sessions principales d'abord : les sous-agents ont besoin de leur chronologie.
+  const isSub = f => f.includes('/subagents/');
+  files = [...files.filter(f => !isSub(f)), ...files.filter(isSub)];
 
   for (const file of files) {
     const entries = parseSessionFile(file);
     const sessionId = basename(file, '.jsonl');
 
+    // Compte de chaque message : dernière ligne session-owner vue dans le fichier ;
+    // avant la première (ou sans aucune), compte de la session parente (sous-agent)
+    // ou compte par défaut.
     const messages = [];
+    const sub = isSub(file);
+    let owner = null;
+    const timeline = [];
+    let pendingOwner = null;
     for (const e of entries) {
-      if (isMessage(e)) messages.push(e);
-      else if (e.type === 'speculation-accept' && e.timeSavedMs) {
+      if (e.type === 'session-owner') {
+        owner = accountOf(e.accountUuid);
+        pendingOwner = owner;
+        continue;
+      }
+      if (isMessage(e)) {
+        e.account = owner ?? (sub ? accountAt(e.sessionId || sessionId, e.timestamp || '') : DEFAULT_ACCOUNT);
+        if (!sub && pendingOwner && e.timestamp
+            && (timeline.length === 0 || timeline[timeline.length - 1].account !== pendingOwner)) {
+          timeline.push({ from: e.timestamp, account: pendingOwner });
+        }
+        pendingOwner = null;
+        messages.push(e);
+      } else if (e.type === 'speculation-accept' && e.timeSavedMs) {
         totalSpeculationTimeSavedMs += e.timeSavedMs;
       }
     }
+    if (!sub && timeline.length) sessionTimeline.set(sessionId, timeline);
 
     // ── Tokens : tous les messages assistant, sidechains inclus ──
     // Les transcripts subagents/workflows portent isSidechain=true sur
@@ -295,38 +367,32 @@ function computeStats(files) {
       // Doublon strict ou état antérieur du streaming → rien de neuf à compter.
       if (prevOut !== undefined && out <= prevOut) continue;
 
-      if (!modelUsage[model]) {
-        modelUsage[model] = {
-          inputTokens: 0, outputTokens: 0,
-          cacheReadInputTokens: 0, cacheCreationInputTokens: 0,
-          webSearchRequests: 0, costUSD: 0,
-          contextWindow: 0, maxOutputTokens: 0
-        };
-      }
-      const mu = modelUsage[model];
-
       // 1re rencontre : compter input + cache une fois, et l'output vu.
       // Lignes suivantes (output plus grand) : n'ajouter que le delta d'output.
       const firstSeen = prevOut === undefined;
       const addedInput = firstSeen ? (usage.input_tokens || 0) : 0;
       const addedCacheCreation = firstSeen ? (usage.cache_creation_input_tokens || 0) : 0;
       const addedOutput = firstSeen ? out : out - prevOut;
-      if (firstSeen) {
-        mu.cacheReadInputTokens += usage.cache_read_input_tokens || 0;
-        mu.cacheCreationInputTokens += addedCacheCreation;
-        mu.webSearchRequests += usage.server_tool_use?.web_search_requests || 0;
-      }
-      mu.inputTokens += addedInput;
-      mu.outputTokens += addedOutput;
       const addedCost = usageCost(model, usage, addedOutput, !firstSeen, msgDate.toISOString().slice(0, 10));
-      mu.costUSD += addedCost;
       seenUsage.set(key, out);
+      const buckets = bucketsFor(msg.account);
+      for (const b of buckets) {
+        const mu = modelUsageEntry(b.modelUsage, model);
+        if (firstSeen) {
+          mu.cacheReadInputTokens += usage.cache_read_input_tokens || 0;
+          mu.cacheCreationInputTokens += addedCacheCreation;
+          mu.webSearchRequests += usage.server_tool_use?.web_search_requests || 0;
+        }
+        mu.inputTokens += addedInput;
+        mu.outputTokens += addedOutput;
+        mu.costUSD += addedCost;
+      }
 
       // Intensité : input + écritures de cache + output (lectures exclues).
       const addedTotal = addedInput + addedCacheCreation + addedOutput;
       if (addedTotal > 0 || addedCost > 0) {
         const day = msgDate.toISOString().split('T')[0];
-        addDay(dailyModelTokens, day, model, addedTotal, addedCost);
+        for (const b of buckets) addDay(b.dailyModelTokens, day, model, addedTotal, addedCost);
         const prof = dayProfile.get(day) || { io: 0, cacheCreation: 0, cost: 0 };
         prof.io += addedInput + addedOutput;
         prof.cacheCreation += addedCacheCreation;
@@ -347,28 +413,33 @@ function computeStats(files) {
     const dateStr = firstDate.toISOString().split('T')[0];
 
     const duration = lastDate.getTime() - firstDate.getTime();
-    if (!longestSession || duration > longestSession.duration) {
-      longestSession = { sessionId, duration, messageCount: main.length, timestamp: first.timestamp };
-    }
-    if (!firstSessionDate || first.timestamp < firstSessionDate) firstSessionDate = first.timestamp;
-    totalSessions++;
-    totalMessages += main.length;
-
-    const daily = dailyActivity.get(dateStr) || { date: dateStr, messageCount: 0, sessionCount: 0, toolCallCount: 0 };
-    daily.sessionCount++;
-    daily.messageCount += main.length;
-    dailyActivity.set(dateStr, daily);
-
-    hourCounts.set(firstDate.getHours(), (hourCounts.get(firstDate.getHours()) || 0) + 1);
-
+    let toolCalls = 0;
     for (const msg of main) {
       if (msg.type !== 'assistant') continue;
       const content = msg.message?.content;
       if (Array.isArray(content)) {
         for (const item of content) {
-          if (item.type === 'tool_use') daily.toolCallCount++;
+          if (item.type === 'tool_use') toolCalls++;
         }
       }
+    }
+
+    // La session (activité, heure, durée) compte pour le compte de son 1er message.
+    for (const b of bucketsFor(first.account)) {
+      if (!b.longestSession || duration > b.longestSession.duration) {
+        b.longestSession = { sessionId, duration, messageCount: main.length, timestamp: first.timestamp };
+      }
+      if (!b.firstSessionDate || first.timestamp < b.firstSessionDate) b.firstSessionDate = first.timestamp;
+      b.totalSessions++;
+      b.totalMessages += main.length;
+
+      const daily = b.dailyActivity.get(dateStr) || { date: dateStr, messageCount: 0, sessionCount: 0, toolCallCount: 0 };
+      daily.sessionCount++;
+      daily.messageCount += main.length;
+      daily.toolCallCount += toolCalls;
+      b.dailyActivity.set(dateStr, daily);
+
+      b.hourCounts.set(firstDate.getHours(), (b.hourCounts.get(firstDate.getHours()) || 0) + 1);
     }
   }
 
@@ -380,32 +451,13 @@ function computeStats(files) {
   // distingue pas tours principaux et sidechains, donc sessions/messages/
   // heures restent basés sur les seuls transcripts.
   const scannedSids = new Set(files.map(f => basename(f, '.jsonl')));
-  const vmSnapshot = ingestVmSnapshot(scannedSids, modelUsage, dailyModelTokens, dayProfile);
+  // Snapshot VM (sessions purgées, toutes antérieures au second compte) : compte par défaut.
+  const vmSnapshot = ingestVmSnapshot(scannedSids, bucketsFor(DEFAULT_ACCOUNT), dayProfile);
 
-  // Jours présents uniquement via des tokens subagents/workflows (sessions
-  // principales purgées) : créer une entrée d'activité vide pour que la
-  // heatmap, construite sur dailyActivity, affiche ces jours orphelins.
-  // (Couvre aussi les jours issus du snapshot VM ci-dessus.)
-  for (const date of dailyModelTokens.keys()) {
-    if (!dailyActivity.has(date)) {
-      dailyActivity.set(date, { date, messageCount: 0, sessionCount: 0, toolCallCount: 0 });
-    }
-  }
-
-  return {
+  const out = {
     version: CACHE_VERSION,
     lastComputedDate: new Date().toISOString().split('T')[0],
-    dailyActivity: [...dailyActivity.values()].sort((a, b) => a.date.localeCompare(b.date)),
-    dailyModelTokens: [...dailyModelTokens.entries()]
-      .map(([date, d]) => ({
-        date, tokensByModel: d.tokensByModel, costUSD: round2(d.costUSD),
-        // Coût par modèle (panneau « Modèles » de l'app) — champ optionnel.
-        costByModel: Object.fromEntries(Object.entries(d.costByModel).map(([m, c]) => [m, round2(c)])),
-      }))
-      .sort((a, b) => a.date.localeCompare(b.date)),
-    modelUsage: Object.fromEntries(Object.entries(modelUsage)
-      .map(([m, u]) => [m, { ...u, costUSD: round2(u.costUSD) }])),
-    totalCostUSD: round2(Object.values(modelUsage).reduce((s, u) => s + u.costUSD, 0)),
+    ...serializeBucket(all),
     tokenMetric: 'input+cacheCreation+output',
     pricing: {
       source: PRICING_SOURCE,
@@ -415,14 +467,56 @@ function computeStats(files) {
       models: PRICING.map(([match, p]) => ({ match, ...p })),
     },
     unpricedModels: [...unpricedModels],
-    totalSessions,
-    totalMessages,
-    longestSession,
-    firstSessionDate,
-    hourCounts: Object.fromEntries(hourCounts),
     totalSpeculationTimeSavedMs,
     // Traçabilité de l'ingestion snapshot VM (champ ignoré par StatsReader).
     vmSnapshotIngested: vmSnapshot,
+  };
+  // Même structure par compte (panneaux étendus de Claude Island : C / M / Σ).
+  if (perAccount) {
+    out.byAccount = Object.fromEntries([...perAccount].map(([id, b]) => [id, serializeBucket(b)]));
+  }
+  return out;
+}
+
+function modelUsageEntry(modelUsage, model) {
+  if (!modelUsage[model]) {
+    modelUsage[model] = {
+      inputTokens: 0, outputTokens: 0,
+      cacheReadInputTokens: 0, cacheCreationInputTokens: 0,
+      webSearchRequests: 0, costUSD: 0,
+      contextWindow: 0, maxOutputTokens: 0
+    };
+  }
+  return modelUsage[model];
+}
+
+function serializeBucket(b) {
+  // Jours présents uniquement via des tokens subagents/workflows (sessions
+  // principales purgées) : créer une entrée d'activité vide pour que la
+  // heatmap, construite sur dailyActivity, affiche ces jours orphelins.
+  // (Couvre aussi les jours issus du snapshot VM.)
+  for (const date of b.dailyModelTokens.keys()) {
+    if (!b.dailyActivity.has(date)) {
+      b.dailyActivity.set(date, { date, messageCount: 0, sessionCount: 0, toolCallCount: 0 });
+    }
+  }
+  return {
+    dailyActivity: [...b.dailyActivity.values()].sort((x, y) => x.date.localeCompare(y.date)),
+    dailyModelTokens: [...b.dailyModelTokens.entries()]
+      .map(([date, d]) => ({
+        date, tokensByModel: d.tokensByModel, costUSD: round2(d.costUSD),
+        // Coût par modèle (panneau « Modèles » de l'app) — champ optionnel.
+        costByModel: Object.fromEntries(Object.entries(d.costByModel).map(([m, c]) => [m, round2(c)])),
+      }))
+      .sort((x, y) => x.date.localeCompare(y.date)),
+    modelUsage: Object.fromEntries(Object.entries(b.modelUsage)
+      .map(([m, u]) => [m, { ...u, costUSD: round2(u.costUSD) }])),
+    totalCostUSD: round2(Object.values(b.modelUsage).reduce((s, u) => s + u.costUSD, 0)),
+    totalSessions: b.totalSessions,
+    totalMessages: b.totalMessages,
+    longestSession: b.longestSession,
+    firstSessionDate: b.firstSessionDate,
+    hourCounts: Object.fromEntries(b.hourCounts),
   };
 }
 
@@ -444,7 +538,7 @@ const round2 = x => Math.round(x * 100) / 100;
 // période du snapshot pour les jours trop maigres. Estimation, pas mesure.
 const PROFILE_MIN_IO = 100_000;
 
-function ingestVmSnapshot(scannedSids, modelUsage, dailyModelTokens, dayProfile) {
+function ingestVmSnapshot(scannedSids, buckets, dayProfile) {
   if (!existsSync(VM_SNAPSHOT_FILE)) return null;
   let snap;
   try {
@@ -491,24 +585,18 @@ function ingestVmSnapshot(scannedSids, modelUsage, dailyModelTokens, dayProfile)
     // Le snapshot ne porte pas toujours le modèle : clé de repli explicite,
     // visible comme telle dans modelUsage plutôt que d'inventer un modèle.
     const model = (typeof e.model === 'string' && e.model) ? e.model : 'vm-archive';
-    if (!modelUsage[model]) {
-      modelUsage[model] = {
-        inputTokens: 0, outputTokens: 0,
-        cacheReadInputTokens: 0, cacheCreationInputTokens: 0,
-        webSearchRequests: 0, costUSD: 0,
-        contextWindow: 0, maxOutputTokens: 0
-      };
-    }
     const day = date.toISOString().split('T')[0];
     const r = ratios(day);
     const cacheCreation = Math.round((input + output) * r.cc);
     const cost = (input + output) * r.cost;
-    modelUsage[model].inputTokens += input;
-    modelUsage[model].outputTokens += output;
-    modelUsage[model].cacheCreationInputTokens += cacheCreation;
-    modelUsage[model].costUSD += cost;
-
-    addDay(dailyModelTokens, day, model, input + output + cacheCreation, cost);
+    for (const b of buckets) {
+      const mu = modelUsageEntry(b.modelUsage, model);
+      mu.inputTokens += input;
+      mu.outputTokens += output;
+      mu.cacheCreationInputTokens += cacheCreation;
+      mu.costUSD += cost;
+      addDay(b.dailyModelTokens, day, model, input + output + cacheCreation, cost);
+    }
     estimatedCacheCreation += cacheCreation;
     estimatedCostUSD += cost;
 

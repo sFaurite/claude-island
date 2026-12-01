@@ -44,6 +44,8 @@ final class TodayTokensCache: @unchecked Sendable {
         var output: Int
         var webSearches: Int
         var fast: Bool
+        /// Compte (accountUuid de la dernière ligne session-owner du fichier) ; nil = inconnu.
+        var accountUuid: String?
 
         var tokens: Int { input + write5m + write1h + output }
         func costUSD(_ pricing: ModelPricing) -> Double {
@@ -55,6 +57,13 @@ final class TodayTokensCache: @unchecked Sendable {
     struct Today: Sendable {
         let tokens: Int
         let costUSD: Double
+        /// Ventilation par accountUuid ("" = inconnu : vieux fichier, sous-agent orphelin).
+        var byAccountUuid: [String: AccountToday] = [:]
+    }
+
+    struct AccountToday: Sendable {
+        var tokens: Int = 0
+        var costUSD: Double = 0
     }
 
     private struct FileState {
@@ -64,6 +73,8 @@ final class TodayTokensCache: @unchecked Sendable {
         var parsedOffset: UInt64
         /// Blocs usage du jour trouvés dans ce fichier, par clé de dédup
         var usage: [String: Usage]
+        /// accountUuid de la dernière ligne session-owner lue (compte courant du fichier)
+        var owner: String? = nil
     }
 
     private let lock = NSLock()
@@ -175,10 +186,30 @@ final class TodayTokensCache: @unchecked Sendable {
         }
         let total = merged.values.reduce(0) { $0 + $1.tokens }
         let cost = merged.values.reduce(0) { $0 + $1.costUSD(pricing) }
+        // Ventilation par compte. Un sous-agent (pas de ligne session-owner) prend le
+        // compte de sa session parente <dossier>/<session>.jsonl.
+        var parentOwner: [String: String] = [:]
+        for path in files.keys where path.contains("/subagents/") {
+            if let range = path.range(of: "/subagents/") {
+                let parent = String(path[..<range.lowerBound]) + ".jsonl"
+                if let owner = files[parent]?.owner { parentOwner[path] = owner }
+            }
+        }
+        var byAccount: [String: AccountToday] = [:]
+        var seen = Set<String>()
+        for (path, state) in files {
+            for (key, u) in state.usage where !seen.contains(key) {
+                seen.insert(key)
+                guard let m = merged[key] else { continue }
+                let uuid = u.accountUuid ?? parentOwner[path] ?? ""
+                byAccount[uuid, default: AccountToday()].tokens += m.tokens
+                byAccount[uuid, default: AccountToday()].costUSD += m.costUSD(pricing)
+            }
+        }
 
         let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
         Self.logger.debug("todayTokens=\(total) cost=\(cost, format: .fixed(precision: 2)) files=\(self.files.count) reparsed=\(reparsed) fullWalk=\(fullWalk) \(ms, format: .fixed(precision: 1))ms")
-        return Today(tokens: total, costUSD: cost)
+        return Today(tokens: total, costUSD: cost, byAccountUuid: byAccount)
     }
 
     // MARK: - Parcours
@@ -213,12 +244,20 @@ final class TodayTokensCache: @unchecked Sendable {
         state.parsedOffset += UInt64(complete.count)
 
         let needleAssistant = "\"assistant\"".utf8, needleUsage = "\"usage\"".utf8
+        let needleOwner = "\"session-owner\"".utf8
         var lineStart = complete.startIndex
         while lineStart < complete.endIndex {
             let lineEnd = complete[lineStart...].firstIndex(of: 0x0A) ?? complete.endIndex
             let line = complete[lineStart..<lineEnd]
             lineStart = lineEnd + 1
-            guard !line.isEmpty, contains(line, needleAssistant), contains(line, needleUsage) else { continue }
+            guard !line.isEmpty else { continue }
+            if contains(line, needleOwner),
+               let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+               obj["type"] as? String == "session-owner" {
+                state.owner = obj["accountUuid"] as? String
+                continue
+            }
+            guard contains(line, needleAssistant), contains(line, needleUsage) else { continue }
 
             guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
                   obj["type"] as? String == "assistant",
@@ -252,7 +291,8 @@ final class TodayTokensCache: @unchecked Sendable {
                     read: usage["cache_read_input_tokens"] as? Int ?? 0,
                     output: output,
                     webSearches: serverTools?["web_search_requests"] as? Int ?? 0,
-                    fast: usage["speed"] as? String == "fast"
+                    fast: usage["speed"] as? String == "fast",
+                    accountUuid: state.owner
                 )
             }
         }

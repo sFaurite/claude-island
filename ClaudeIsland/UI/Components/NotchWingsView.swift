@@ -15,7 +15,13 @@ import os.log
 @MainActor
 final class NotchWingsController: ObservableObject {
     @Published var rateLimits: RateLimitData?
+    /// Comptes supplémentaires (~/.config/claude-comptes/comptes.json), sans le principal.
+    @Published var otherLimits: [AccountRateLimits] = RateLimitService.others.map {
+        AccountRateLimits(account: $0.account, data: RateLimitService.loadFromDisk(account: $0.account))
+    }
     @Published var stats: DailyStats?
+    /// Statistiques par compte (id de compte), pour les panneaux étendus.
+    @Published var statsByAccount: [String: DailyStats] = [:]
     @Published var tick: Bool = false // forces view refresh for staleness check
 
     private static let logger = Logger(subsystem: "com.claudeisland", category: "NotchWingsController")
@@ -29,10 +35,11 @@ final class NotchWingsController: ObservableObject {
 
         // Stats : chargement depuis le fichier cache (async pour ne pas bloquer le main thread)
         Task { @MainActor [weak self] in
-            let loaded = await Task.detached { StatsReader.read() }.value
+            let loaded = await Task.detached { StatsReader.readAll() }.value
             // Ne pas écraser si startAutoRefresh() a déjà mis à jour entre-temps
             if self?.stats == nil {
-                self?.stats = loaded
+                self?.stats = loaded?.all
+                self?.statsByAccount = loaded?.byAccount ?? [:]
             }
         }
     }
@@ -40,10 +47,14 @@ final class NotchWingsController: ObservableObject {
     func refresh() {
         Task {
             async let rl = fetchRateLimits()
-            async let st = Task.detached { StatsReader.read() }.value
+            async let others = fetchOtherLimits()
+            async let st = Task.detached { StatsReader.readAll() }.value
 
             rateLimits = await rl
-            stats = await st
+            otherLimits = await others
+            let set = await st
+            stats = set?.all
+            statsByAccount = set?.byAccount ?? [:]
         }
     }
 
@@ -94,6 +105,23 @@ final class NotchWingsController: ObservableObject {
             Self.logger.warning("Rate limit fetch failed: \(error.localizedDescription, privacy: .public)")
             return rateLimits
         }
+    }
+
+    /// Un relevé par compte supplémentaire ; en cas d'échec (pas encore connecté,
+    /// 429), on garde la valeur précédente ou le cache disque.
+    private func fetchOtherLimits() async -> [AccountRateLimits] {
+        var result: [AccountRateLimits] = []
+        for service in RateLimitService.others {
+            let previous = otherLimits.first(where: { $0.id == service.account.id })?.data
+            do {
+                result.append(AccountRateLimits(account: service.account, data: try await service.fetch()))
+            } catch {
+                let fallback = previous ?? RateLimitService.loadFromDisk(account: service.account)
+                // Un quota factice resté sur le disque ne survit pas à la fin de la démo.
+                result.append(AccountRateLimits(account: service.account, data: fallback?.demo == true ? nil : fallback))
+            }
+        }
+        return result
     }
 }
 
@@ -147,7 +175,12 @@ enum WingSection: Equatable {
 
 struct NotchWingsView: View {
     let rateLimits: RateLimitData?
+    /// Quotas des comptes supplémentaires : un groupe de pastilles par compte, préfixé
+    /// de son initiale ; le compte principal reste au plus près de l'encoche.
+    var otherLimits: [AccountRateLimits] = []
     let stats: DailyStats?
+    /// Statistiques par compte : les panneaux étendus basculent entre C, M et Σ.
+    var statsByAccount: [String: DailyStats] = [:]
     let notchWidth: CGFloat
     let height: CGFloat
     var tick: Bool = false // triggers re-render for staleness
@@ -169,6 +202,10 @@ struct NotchWingsView: View {
     @AppStorage("allTimeModelHidden") private var modelHiddenRaw: String = ""
     /// Record : jour au plus de tokens (false) ou au coût API le plus élevé (true).
     @AppStorage("recordByCost") private var recordByCost: Bool = false
+    /// Sélecteur général : id de compte, ou "all" (Σ, par défaut). Il pilote la heatmap
+    /// et les compteurs des ailes et tous les panneaux étendus ; les barres de quota
+    /// de l'encoche restent, elles, toujours affichées pour tous les comptes.
+    @AppStorage("statsScope") private var statsScope: String = "all"
     /// En-tête du tableau de projection survolé (bulle d'aide).
     @State private var hoveredProjectionHeader: Int?
     @AppStorage("wingsElements") private var wingsElementsData: Data = {
@@ -193,10 +230,19 @@ struct NotchWingsView: View {
     private let wingCornerRadius: CGFloat = 6
     private var detailPanelHeight: CGFloat {
         guard let section = expandedSection else { return 108 }
+        let base = basePanelHeight(section)
+        // Sélecteur en onglets verticaux sur le bord droit : il n'ajoute pas de hauteur,
+        // il en impose seulement un minimum.
+        return showsScopeSwitch(section) ? max(base, scopeSwitchHeight) : base
+    }
+
+    private func basePanelHeight(_ section: WingSection) -> CGFloat {
         switch section {
         case .daily:
-            guard let st = stats, !st.last7Days.isEmpty else { return 108 }
-            return CGFloat(20 + 18 + st.last7Days.count * 18)
+            // Place réservée pour le périmètre le plus long (le panneau ne change pas de taille).
+            let rows = allScopes.compactMap { statsFor($0)?.last7Days.count }.max() ?? 0
+            guard rows > 0 else { return 108 }
+            return CGFloat(20 + 18 + rows * 18)
         case .tokensAllTime where allTimeView == "models":
             // Marges, titre, onglets, 2 lignes de bascules, pastilles, synthèse
             // (6 intervalles de 8), corps (histogramme ou graphe)
@@ -270,6 +316,10 @@ struct NotchWingsView: View {
         .onChange(of: modelStyleRaw) { _, _ in
             if expandedSection == .tokensAllTime { expandedHeight = detailPanelHeight + 8 }
         }
+        .onChange(of: statsScope) { _, _ in
+            if expandedSection != nil { expandedHeight = detailPanelHeight + 8 }
+        }
+
     }
 
     // MARK: - Toggle
@@ -325,31 +375,30 @@ struct NotchWingsView: View {
     private func dynamicWingContent(for side: WingSide) -> some View {
         let visibleElements = wingsElements.filter { $0.side == side && $0.visible }
         let hasRateLimits = rateLimits != nil
-        let hasStats = stats != nil
+        // Un élément de stats garde sa place s'il a du contenu dans au moins un périmètre.
+        let hasStats = allScopes.contains { statsFor($0) != nil }
         let needsData = visibleElements.contains { ["fable", "5h", "7j"].contains($0.id) } ? hasRateLimits : true
         let needsStats = visibleElements.contains { ["heatmap", "tokensAllTime", "tokensToday", "lastDay", "record"].contains($0.id) } ? hasStats : true
 
+        let hasQuota = visibleElements.contains { Self.quotaElementIDs.contains($0.id) }
         if visibleElements.isEmpty || (!needsData && !needsStats) {
             Text("—")
                 .font(wingFont)
                 .foregroundColor(.white.opacity(0.4))
         } else {
-            // Stale warning for rate limits on this side
-            if let rl = rateLimits,
+            let multi = hasOtherAccounts && hasQuota
+
+            // Stale warning for rate limits on this side (en multi-compte : dans chaque ligne)
+            if !multi, let rl = rateLimits,
                visibleElements.contains(where: { $0.id == "fable" || $0.id == "5h" || $0.id == "7j" }),
                rl.fetchedAt.timeIntervalSinceNow < -staleThreshold {
-                HStack(spacing: 3) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: fontSize - 2))
-                    Text(formatElapsed(since: rl.fetchedAt))
-                        .font(smallFont)
-                }
-                .foregroundColor(TerminalColors.amber)
-                .allowsHitTesting(false)
+                staleWarning(since: rl.fetchedAt)
             }
 
-            // Éléments réellement rendus (évite un séparateur orphelin quand un élément est vide, ex. 5h nul)
-            let renderedElements = visibleElements.filter { wingElementHasContent($0) }
+            // Éléments réellement rendus (évite un séparateur orphelin quand un élément est vide, ex. 5h nul).
+            // En multi-compte, les pastilles de quota du côté forment un seul bloc, à la place de la première.
+            let renderedElements = renderedWingElements(visibleElements, multi: multi)
+            let firstStatsID = renderedElements.first(where: { Self.statsElementIDs.contains($0.id) })?.id
             ForEach(Array(renderedElements.enumerated()), id: \.element.id) { index, element in
                 if index > 0 {
                     // Separator: vertical bar after heatmap, dot between others
@@ -357,22 +406,398 @@ struct NotchWingsView: View {
                         Rectangle().fill(.white.opacity(0.15)).frame(width: 1, height: 20)
                             .allowsHitTesting(false)
                     } else {
+                        // Compte sans activité : les points entre emplacements vides disparaissent (la place reste).
                         Text("·").font(wingFont).foregroundColor(.white.opacity(0.2))
+                            .opacity(scopedStats == nil && Self.statsElementIDs.contains(element.id) ? 0 : 1)
                             .allowsHitTesting(false)
                     }
                 }
 
-                wingElementView(for: element)
+                if multi && Self.quotaElementIDs.contains(element.id) {
+                    quotaRows(visibleElements.filter { Self.quotaElementIDs.contains($0.id) })
+                } else if Self.statsElementIDs.contains(element.id) {
+                    // Place du plus grand périmètre réservée par des copies invisibles ;
+                    // « aucune activité » dans le premier emplacement si le compte est vide.
+                    ZStack(alignment: .leading) {
+                        ForEach(otherScopes, id: \.self) { scope in
+                            wingElementView(for: element, stats: statsFor(scope))
+                                .hidden()
+                                .allowsHitTesting(false)
+                        }
+                        if scopedStats == nil && element.id == firstStatsID {
+                            Text("aucune activité")
+                                .font(wingFont)
+                                .foregroundColor(.white.opacity(0.4))
+                                .fixedSize()
+                        } else {
+                            wingElementView(for: element, stats: scopedStats)
+                        }
+                    }
+                } else {
+                    wingElementView(for: element, stats: scopedStats)
+                }
             }
 
             // Overage pill (always follows rate limits if present on this side)
-            if let rl = rateLimits, rl.overageUtilization > 0,
+            if !multi, let rl = rateLimits, rl.overageUtilization > 0,
                visibleElements.contains(where: { $0.id == "5h" || $0.id == "7j" }) {
                 overagePill(utilization: rl.overageUtilization)
                     .contentShape(Rectangle())
-                    .onTapGesture { toggleSection(.overage) }
+                    .onTapGesture { toggleQuota(.overage, account: nil) }
             }
         }
+    }
+
+    private func staleWarning(since date: Date) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: fontSize - 2))
+            Text(formatElapsed(since: date))
+                .font(smallFont)
+        }
+        .foregroundColor(TerminalColors.amber)
+        .allowsHitTesting(false)
+    }
+
+    // MARK: - Comptes supplémentaires
+
+    private static let quotaElementIDs: Set<String> = ["fable", "5h", "7j"]
+    private static let statsElementIDs: Set<String> = ["heatmap", "tokensAllTime", "tokensToday", "lastDay", "record"]
+
+    /// Au moins un compte supplémentaire a un quota à montrer (connecté ou en démo).
+    private var hasOtherAccounts: Bool { otherLimits.contains { $0.data != nil } }
+
+    private func renderedWingElements(_ visible: [WingElement], multi: Bool) -> [WingElement] {
+        guard multi, let firstQuota = visible.first(where: { Self.quotaElementIDs.contains($0.id) }) else {
+            return visible.filter { wingElementHasContent($0) }
+        }
+        return visible.filter { element in
+            Self.quotaElementIDs.contains(element.id) ? element.id == firstQuota.id : wingElementHasContent(element)
+        }
+    }
+
+    private struct QuotaRowModel: Identifiable {
+        let id: String
+        let account: ClaudeAccount
+        let data: RateLimitData?
+        /// nil = compte principal (convention de toggleQuota)
+        let accountID: String?
+    }
+
+    /// Bloc de quotas multi-compte, dans la hauteur de l'aile : une colonne de
+    /// cartouches (C, M…), puis une colonne par quota dont le libellé (« Fable »,
+    /// « 7j ») est commun et centré, avec une barre par compte empilée à sa droite.
+    private func quotaRows(_ quotaElements: [WingElement]) -> some View {
+        let primary = ClaudeAccount.all.first ?? .primary
+        let rows = [QuotaRowModel(id: primary.id, account: primary, data: rateLimits, accountID: nil)]
+            + otherLimits.filter { $0.data != nil }.map {
+                QuotaRowModel(id: $0.id, account: $0.account, data: $0.data, accountID: $0.account.id)
+            }
+        let rowHeight = max(10, (height - 8) / CGFloat(rows.count))
+        let columns = quotaElements.filter { element in
+            rows.contains { row in row.data.map { quotaHasContent(element.id, $0) } ?? false }
+        }
+        let anyOverage = rows.contains { ($0.data?.overageUtilization ?? 0) > 0 }
+
+        return HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(rows) { row in
+                    HStack(spacing: 2) {
+                        accountBadge(row.account, demo: row.data?.demo == true, height: rowHeight - 3,
+                                     active: statsScope == "all" || statsScope == row.account.id)
+                            .contentShape(Rectangle())
+                            .onTapGesture { selectAccount(row.account.id) }
+                        if let data = row.data, data.demo != true, data.fetchedAt.timeIntervalSinceNow < -staleThreshold {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: fontSize - 3))
+                                .foregroundColor(TerminalColors.amber)
+                                .help("Quota relevé " + formatElapsed(since: data.fetchedAt))
+                        }
+                    }
+                    .frame(height: rowHeight)
+                }
+            }
+            ForEach(Array(columns.enumerated()), id: \.element.id) { index, element in
+                if index > 0 {
+                    Text("·").font(wingFont).foregroundColor(.white.opacity(0.2))
+                        .allowsHitTesting(false)
+                }
+                HStack(spacing: 4) {
+                    Text(Self.quotaLabel(element.id))
+                        .font(boldFont)
+                        .foregroundColor(.white.opacity(0.5))
+                        .fixedSize()
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(rows) { row in
+                            Group {
+                                if let data = row.data, quotaHasContent(element.id, data) {
+                                    quotaPillBody(element.id, data: data, account: row.accountID)
+                                } else {
+                                    Text("—").font(smallFont).foregroundColor(.white.opacity(0.3))
+                                }
+                            }
+                            .frame(height: rowHeight)
+                        }
+                    }
+                }
+            }
+            if anyOverage {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(rows) { row in
+                        Group {
+                            if let data = row.data, data.overageUtilization > 0 {
+                                overagePill(utilization: data.overageUtilization)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture { toggleQuota(.overage, account: row.accountID) }
+                            } else {
+                                Color.clear.frame(width: 1)
+                            }
+                        }
+                        .frame(height: rowHeight)
+                    }
+                }
+            }
+        }
+    }
+
+    private static func quotaLabel(_ id: String) -> String {
+        switch id {
+        case "fable": return "Fable"
+        default: return id
+        }
+    }
+
+    /// Cartouches de l'encoche = sélecteur général. Tous allumés : Σ. Un clic sur un
+    /// cartouche n'allume que lui ; un nouveau clic sur le même revient à Σ.
+    private func selectAccount(_ id: String) {
+        statsScope = statsScope == id ? "all" : id
+    }
+
+    /// Libellé court (I, II) dans un cartouche blanc de hauteur fixe : les cartouches
+    /// empilés ne se touchent pas, ont tous la largeur du plus long libellé et le
+    /// libellé y est centré. Éteint quand le compte n'est pas dans le périmètre affiché.
+    private func accountBadge(_ account: ClaudeAccount, demo: Bool, height: CGFloat? = nil, active: Bool = true) -> some View {
+        let h = height ?? (fontSize + 2)
+        let font = Font.system(size: max(7, h - 2), weight: .bold, design: .serif)
+        let widest = ClaudeAccount.all.map(\.short).max { $0.count < $1.count } ?? account.short
+        let help: String
+        if !multiAccount {
+            help = account.label
+        } else if statsScope == account.id {
+            help = "\(account.label) seul — cliquer pour revenir à la somme (Σ)"
+        } else {
+            help = "\(account.label)\(demo ? " (quota factice)" : "") — cliquer pour n'afficher que ce compte"
+        }
+        return ZStack {
+            Text(widest).font(font).hidden()
+            Text(account.short)
+                .font(font)
+                .foregroundColor(active ? .black.opacity(0.85) : .white.opacity(0.45))
+        }
+        .padding(.horizontal, 3)
+        .frame(height: h)
+        .background(RoundedRectangle(cornerRadius: 3).fill(.white.opacity(active ? 0.7 : 0.15)))
+        .fixedSize()
+        .help(help)
+    }
+
+    private func quotaHasContent(_ id: String, _ rl: RateLimitData) -> Bool {
+        switch id {
+        case "fable": return rl.fableUtilization != nil && rl.fableReset != nil
+        case "5h": return rl.fiveHourUtilization != nil && rl.fiveHourReset != nil
+        default: return true
+        }
+    }
+
+    /// Pastille de quota d'un compte (nil = compte principal) ; un clic ouvre son détail.
+    @ViewBuilder
+    private func quotaPill(_ id: String, data rl: RateLimitData, account: String?) -> some View {
+        switch id {
+        case "fable":
+            if let util = rl.fableUtilization, let reset = rl.fableReset {
+                rateLimitPill(label: "Fable", utilization: util, reset: reset, forceUnit: .days, windowSeconds: 7 * 86400)
+                    .contentShape(Rectangle())
+                    .onTapGesture { toggleQuota(.rateLimitFable, account: account) }
+            }
+        case "5h":
+            if let util = rl.fiveHourUtilization, let reset = rl.fiveHourReset {
+                rateLimitPill(label: "5h", utilization: util, reset: reset, forceUnit: nil, windowSeconds: 5 * 3600)
+                    .contentShape(Rectangle())
+                    .onTapGesture { toggleQuota(.rateLimit5h, account: account) }
+            }
+        case "7j":
+            rateLimitPill(label: "7j", utilization: rl.sevenDayUtilization, reset: rl.sevenDayReset, forceUnit: .days, windowSeconds: 7 * 86400)
+                .contentShape(Rectangle())
+                .onTapGesture { toggleQuota(.rateLimit7j, account: account) }
+        default:
+            EmptyView()
+        }
+    }
+
+    /// Barre + pourcentage + reset d'un quota (sans libellé : colonne multi-compte).
+    @ViewBuilder
+    private func quotaPillBody(_ id: String, data rl: RateLimitData, account: String?) -> some View {
+        switch id {
+        case "fable":
+            if let util = rl.fableUtilization, let reset = rl.fableReset {
+                rateLimitPillBody(utilization: util, reset: reset, forceUnit: .days, windowSeconds: 7 * 86400)
+                    .contentShape(Rectangle())
+                    .onTapGesture { toggleQuota(.rateLimitFable, account: account) }
+            }
+        case "5h":
+            if let util = rl.fiveHourUtilization, let reset = rl.fiveHourReset {
+                rateLimitPillBody(utilization: util, reset: reset, forceUnit: nil, windowSeconds: 5 * 3600)
+                    .contentShape(Rectangle())
+                    .onTapGesture { toggleQuota(.rateLimit5h, account: account) }
+            }
+        case "7j":
+            rateLimitPillBody(utilization: rl.sevenDayUtilization, reset: rl.sevenDayReset, forceUnit: .days, windowSeconds: 7 * 86400)
+                .contentShape(Rectangle())
+                .onTapGesture { toggleQuota(.rateLimit7j, account: account) }
+        default:
+            EmptyView()
+        }
+    }
+
+    /// Ouvre (ou referme) le détail d'un quota ; un clic sur la même pastille d'un
+    /// autre compte bascule le panneau sur ce compte au lieu de le fermer.
+    private func toggleQuota(_ section: WingSection, account: String?) {
+        // Barre d'un compte : le sélecteur général passe sur ce compte.
+        let id = account ?? ClaudeAccount.all.first?.id ?? "all"
+        let target = hasOtherAccounts ? id : statsScope
+        if expandedSection == section && statsScope == target {
+            expandedSection = nil
+        } else {
+            statsScope = target
+            expandedSection = section
+        }
+    }
+
+    /// Quota affiché dans le panneau de détail, et suffixe de titre quand il y a plusieurs comptes.
+    private var detailLimits: RateLimitData? { limitsFor(statsScope) }
+
+    private func limitsFor(_ scope: String) -> RateLimitData? {
+        guard hasOtherAccounts else { return rateLimits }
+        if scope == "all" { return combinedLimits }
+        if scope == ClaudeAccount.all.first?.id { return rateLimits }
+        return otherLimits.first(where: { $0.id == scope })?.data
+    }
+
+    /// Σ : part utilisée de la capacité cumulée des comptes (abonnements de même
+    /// taille) = moyenne des taux ; reset moyen, ce qui donne l'attendu moyen.
+    private var combinedLimits: RateLimitData? {
+        let all = ([rateLimits] + otherLimits.map(\.data)).compactMap { $0 }
+        guard !all.isEmpty else { return nil }
+        func mean(_ xs: [Double]) -> Double? { xs.isEmpty ? nil : xs.reduce(0, +) / Double(xs.count) }
+        func meanDate(_ ds: [Date]) -> Date? {
+            ds.isEmpty ? nil : Date(timeIntervalSinceReferenceDate: ds.map(\.timeIntervalSinceReferenceDate).reduce(0, +) / Double(ds.count))
+        }
+        let fables = all.compactMap { r in r.fableUtilization.flatMap { u in r.fableReset.map { (u, $0) } } }
+        let fives = all.compactMap { r in r.fiveHourUtilization.flatMap { u in r.fiveHourReset.map { (u, $0) } } }
+        return RateLimitData(
+            fiveHourUtilization: mean(fives.map(\.0)),
+            fiveHourReset: meanDate(fives.map(\.1)),
+            sevenDayUtilization: mean(all.map(\.sevenDayUtilization)) ?? 0,
+            sevenDayReset: meanDate(all.map(\.sevenDayReset)) ?? Date(),
+            overageUtilization: mean(all.map(\.overageUtilization)) ?? 0,
+            fableUtilization: mean(fables.map(\.0)),
+            fableReset: meanDate(fables.map(\.1)),
+            fetchedAt: all.map(\.fetchedAt).min() ?? Date(),
+            demo: all.contains { $0.demo == true } ? true : nil
+        )
+    }
+
+    private func titleSuffix(_ scope: String) -> String {
+        guard hasOtherAccounts else { return "" }
+        if scope == "all" { return " — Σ des comptes" }
+        guard let account = ClaudeAccount.all.first(where: { $0.id == scope }) else { return "" }
+        return " — " + account.label + (limitsFor(scope)?.demo == true ? " (démo)" : "")
+    }
+
+    // MARK: - Sélecteur de périmètre (C / M / Σ)
+
+    private var scopeTabHeight: CGFloat { fontSize + 10 }
+    private let scopeTabSpacing: CGFloat = 2
+    /// Hauteur de la colonne d'onglets, retrait sous le coin arrondi du panneau compris.
+    private var scopeSwitchHeight: CGFloat {
+        let n = CGFloat(ClaudeAccount.all.count)
+        return wingCornerRadius + n * scopeTabHeight + (n - 1) * scopeTabSpacing + 6
+    }
+
+    private func isQuotaSection(_ section: WingSection) -> Bool {
+        [.rateLimitFable, .rateLimit5h, .rateLimit7j, .overage].contains(section)
+    }
+
+    /// Sélecteur affiché dès qu'il y a plusieurs comptes à départager (quota ou stats).
+    private var multiAccount: Bool {
+        ClaudeAccount.all.count > 1 && (hasOtherAccounts || !statsByAccount.isEmpty)
+    }
+
+    private func showsScopeSwitch(_ section: WingSection) -> Bool { multiAccount }
+
+    /// Statistiques du périmètre choisi (Σ par défaut).
+    private var scopedStats: DailyStats? { statsFor(statsScope) }
+
+    private func statsFor(_ scope: String) -> DailyStats? {
+        scope == "all" || statsByAccount.isEmpty ? stats : statsByAccount[scope]
+    }
+
+    /// Tous les périmètres du sélecteur (I, II…, Σ) ; chaque bloc réserve la place du
+    /// plus grand, pour que rien ne bouge quand on change de compte.
+    private var allScopes: [String] {
+        multiAccount ? ClaudeAccount.all.map(\.id) + ["all"] : [statsScope]
+    }
+
+    /// Périmètres autres que le courant (copies invisibles qui réservent la place).
+    private var otherScopes: [String] { allScopes.filter { $0 != statsScope } }
+
+    private func scopeSwitch(for section: WingSection) -> some View {
+        let sum = isQuotaSection(section) ? "la capacité cumulée des comptes" : "la somme des comptes"
+        // Colonne d'onglets accrochée au bord droit du panneau : coins arrondis côté
+        // extérieur seulement, départ sous le coin arrondi du panneau. Même sélection
+        // que les cartouches de l'encoche : tous allumés = Σ ; un clic n'allume que
+        // l'onglet cliqué ; un nouveau clic sur le même revient à Σ.
+        let options = ClaudeAccount.all.map { account in
+            (id: account.id, label: account.short,
+             help: statsScope == account.id
+                ? "\(account.label) seul — cliquer pour revenir à \(sum) (Σ)"
+                : "\(account.label) — cliquer pour n'afficher que ce compte")
+        }
+        return VStack(spacing: scopeTabSpacing) {
+            ForEach(options, id: \.id) { option in
+                let isOn = statsScope == "all" || statsScope == option.id
+                Text(option.label)
+                    .font(.system(size: fontSize, weight: .bold, design: .serif))
+                    .foregroundColor(isOn ? .black.opacity(0.85) : .white.opacity(0.6))
+                    .frame(width: 24, height: scopeTabHeight)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(isOn ? Color.white.opacity(0.75) : Color.white.opacity(0.08)))
+                    .contentShape(Rectangle())
+                    .onTapGesture { selectAccount(option.id) }
+                    .help(option.help)
+            }
+        }
+        .padding(3)
+        .background(wingBackground)
+        .clipShape(UnevenRoundedRectangle(
+            topLeadingRadius: 0, bottomLeadingRadius: 0,
+            bottomTrailingRadius: wingCornerRadius, topTrailingRadius: wingCornerRadius
+        ))
+        .padding(.top, wingCornerRadius)
+    }
+
+    /// Panneau d'un compte sans activité enregistrée : même taille et même fond que
+    /// le panneau Σ (copie invisible), message centré.
+    private func emptyScopePanel(_ scope: String, section: WingSection) -> some View {
+        let label = ClaudeAccount.all.first(where: { $0.id == scope })?.label ?? scope
+        return detailPanelBody(for: section, scope: "all")
+            .hidden()
+            .overlay {
+                Text("Aucune activité enregistrée sur le compte \(label)")
+                    .font(smallFont)
+                    .foregroundColor(.white.opacity(0.5))
+            }
+            .background(wingBackground)
+            .clipShape(RoundedRectangle(cornerRadius: wingCornerRadius))
     }
 
     private func wingElementHasContent(_ element: WingElement) -> Bool {
@@ -386,36 +811,22 @@ struct NotchWingsView: View {
         case "7j":
             return rateLimits != nil
         case "heatmap", "tokensAllTime", "tokensToday":
-            return stats != nil
+            return allScopes.contains { statsFor($0) != nil }
         case "record":
-            return (stats?.recordTokens ?? 0) > 0
+            return allScopes.contains { (statsFor($0)?.recordTokens ?? 0) > 0 }
         case "lastDay":
-            return stats?.lastDayDate != nil
+            return allScopes.contains { statsFor($0)?.lastDayDate != nil }
         default:
             return true
         }
     }
 
     @ViewBuilder
-    private func wingElementView(for element: WingElement) -> some View {
+    private func wingElementView(for element: WingElement, stats: DailyStats?) -> some View {
         switch element.id {
-        case "fable":
-            if let rl = rateLimits, let util = rl.fableUtilization, let reset = rl.fableReset {
-                rateLimitPill(label: "Fable", utilization: util, reset: reset, forceUnit: .days, windowSeconds: 7 * 86400)
-                    .contentShape(Rectangle())
-                    .onTapGesture { toggleSection(.rateLimitFable) }
-            }
-        case "5h":
-            if let rl = rateLimits, let util = rl.fiveHourUtilization, let reset = rl.fiveHourReset {
-                rateLimitPill(label: "5h", utilization: util, reset: reset, forceUnit: nil, windowSeconds: 5 * 3600)
-                    .contentShape(Rectangle())
-                    .onTapGesture { toggleSection(.rateLimit5h) }
-            }
-        case "7j":
+        case "fable", "5h", "7j":
             if let rl = rateLimits {
-                rateLimitPill(label: "7j", utilization: rl.sevenDayUtilization, reset: rl.sevenDayReset, forceUnit: .days, windowSeconds: 7 * 86400)
-                    .contentShape(Rectangle())
-                    .onTapGesture { toggleSection(.rateLimit7j) }
+                quotaPill(element.id, data: rl, account: nil)
             }
         case "heatmap":
             if let st = stats {
@@ -598,23 +1009,53 @@ struct NotchWingsView: View {
 
     // MARK: - Unified Detail Panel
 
-    @ViewBuilder
     private func detailPanel(for section: WingSection) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            // Le panneau garde la taille du plus grand périmètre (copies invisibles) :
+            // la colonne d'onglets ne bouge pas quand on change de compte.
+            ZStack(alignment: .topTrailing) {
+                ForEach(otherScopes, id: \.self) { scope in
+                    panelContent(for: section, scope: scope)
+                        .hidden()
+                        .allowsHitTesting(false)
+                }
+                panelContent(for: section, scope: statsScope)
+            }
+            if showsScopeSwitch(section) {
+                scopeSwitch(for: section)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func panelContent(for section: WingSection, scope: String) -> some View {
+        if !isQuotaSection(section), showsScopeSwitch(section), statsFor(scope) == nil {
+            emptyScopePanel(scope, section: section)
+        } else {
+            detailPanelBody(for: section, scope: scope)
+        }
+    }
+
+    @ViewBuilder
+    private func detailPanelBody(for section: WingSection, scope: String) -> some View {
+        let stats = statsFor(scope)
+        let detailLimits = limitsFor(scope)
+        let detailTitleSuffix = titleSuffix(scope)
         switch section {
         case .rateLimitFable:
-            if let rl = rateLimits, let util = rl.fableUtilization, let reset = rl.fableReset {
-                rateLimitDetail(title: "Current week (Fable)", utilization: util, reset: reset, windowSeconds: 7 * 86400)
+            if let rl = detailLimits, let util = rl.fableUtilization, let reset = rl.fableReset {
+                rateLimitDetail(title: "Current week (Fable)" + detailTitleSuffix, utilization: util, reset: reset, windowSeconds: 7 * 86400)
             }
         case .rateLimit5h:
-            if let rl = rateLimits, let util = rl.fiveHourUtilization, let reset = rl.fiveHourReset {
-                rateLimitDetail(title: "Rate Limit 5h", utilization: util, reset: reset, windowSeconds: 5 * 3600)
+            if let rl = detailLimits, let util = rl.fiveHourUtilization, let reset = rl.fiveHourReset {
+                rateLimitDetail(title: "Rate Limit 5h" + detailTitleSuffix, utilization: util, reset: reset, windowSeconds: 5 * 3600)
             }
         case .rateLimit7j:
-            if let rl = rateLimits {
-                rateLimitDetail(title: "Rate Limit 7j", utilization: rl.sevenDayUtilization, reset: rl.sevenDayReset, windowSeconds: 7 * 86400)
+            if let rl = detailLimits {
+                rateLimitDetail(title: "Rate Limit 7j" + detailTitleSuffix, utilization: rl.sevenDayUtilization, reset: rl.sevenDayReset, windowSeconds: 7 * 86400)
             }
         case .overage:
-            if let rl = rateLimits {
+            if let rl = detailLimits {
                 overageDetail(utilization: rl.overageUtilization)
             }
         case .heatmap:
@@ -1244,6 +1685,18 @@ struct NotchWingsView: View {
     private enum ResetUnit { case days }
 
     private func rateLimitPill(label: String, utilization: Double, reset: Date, forceUnit: ResetUnit?, windowSeconds: TimeInterval) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(boldFont)
+                .foregroundColor(.white.opacity(0.5))
+                .fixedSize(horizontal: true, vertical: false) // évite « Fable » → « Fab… »
+
+            rateLimitPillBody(utilization: utilization, reset: reset, forceUnit: forceUnit, windowSeconds: windowSeconds)
+        }
+    }
+
+    /// Barre, pourcentage et délai de reset (sans libellé).
+    private func rateLimitPillBody(utilization: Double, reset: Date, forceUnit: ResetUnit?, windowSeconds: TimeInterval) -> some View {
         let timeRemaining = max(0, reset.timeIntervalSinceNow)
         let elapsed = windowSeconds - timeRemaining
         let expectedUtil = min(1.0, max(0, elapsed / windowSeconds))
@@ -1253,11 +1706,6 @@ struct NotchWingsView: View {
         let officeUtil = officeExpectedUtilization(reset: reset, windowSeconds: windowSeconds)
 
         return HStack(spacing: 4) {
-            Text(label)
-                .font(boldFont)
-                .foregroundColor(.white.opacity(0.5))
-                .fixedSize(horizontal: true, vertical: false) // évite « Fable » → « Fab… »
-
             progressBar(utilization: utilization, expectedUtilization: expectedUtil, secondaryExpected: weekdayUtil, tertiaryExpected: officeUtil)
 
             // Le temps de reset (« 1h », « 4j ») suffit à indiquer le compte à
