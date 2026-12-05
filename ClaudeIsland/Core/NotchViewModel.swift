@@ -226,11 +226,11 @@ class NotchViewModel: ObservableObject {
             let notchRight = screenRect.midX + deviceNotchRect.width / 2 + 16
             let inWingsVertical = location.y >= wingsBottom && location.y <= wingsTop
             let inWingsHorizontal = location.x < notchLeft || location.x > notchRight
-            // Also include expanded detail panel area
+            // Also include expanded detail panel area — toute la largeur, sous
+            // l'encoche comprise (panneau en pleine largeur ou déplacé)
             let inExpandedArea = expandedWingSection != nil
                 && location.y >= (wingsBottom - wingsExpandedHeight)
                 && location.y < wingsBottom
-                && inWingsHorizontal
             let overWings = (inWingsVertical && inWingsHorizontal) || inExpandedArea
             if overWings != isMouseOverWings {
                 isMouseOverWings = overWings
@@ -291,7 +291,10 @@ class NotchViewModel: ObservableObject {
                     width: screenRect.width,
                     height: wingsTop - wingsBottom
                 )
-                if !wingsArea.contains(location) || !inWingsHorizontal {
+                // Sous les ailes, la colonne de l'encoche fait partie de la zone
+                // des panneaux (pleine largeur) ; seule la hauteur des ailes l'exclut.
+                let inNotchColumnAtBars = !inWingsHorizontal && location.y >= wingsTop - deviceNotchRect.height
+                if !wingsArea.contains(location) || inNotchColumnAtBars {
                     expandedWingSection = nil
                 }
             }

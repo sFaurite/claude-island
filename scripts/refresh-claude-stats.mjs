@@ -51,6 +51,10 @@ const CLI_PROJECT_ROOTS = [
 //   { "version": 1, "events": [ { "ts": "ISO-8601", "sid": "...",
 //     "input": N, "output": N, "model": "claude-..." (optionnel) } ] }
 const VM_SNAPSHOT_FILE = join(homedir(), '.claude-island', 'vm-usage-snapshot.json');
+// Archive des jours consolidés (heatmap : activité + tokens/coût par jour), qui
+// ne fait que grossir : un jour dont les transcripts ont disparu (purge, perte du
+// miroir…) reste affiché et compté. Par jour, la version la plus riche gagne.
+const DAILY_ARCHIVE_FILE = join(homedir(), '.claude-island', 'daily-archive.json');
 const DESKTOP_AGENT_DIR = join(homedir(), 'Library', 'Application Support', 'Claude', 'local-agent-mode-sessions');
 // CLAUDE_STATS_OUT : écrire ailleurs (tests) sans toucher au cache lu par l'app.
 const CACHE_FILE = process.env.CLAUDE_STATS_OUT || join(CLAUDE_DIR, 'stats-cache.json');
@@ -313,6 +317,11 @@ function computeStats(files) {
     return acc;
   };
 
+  // Pulsation (record de débit des ailes) : un appel = [début ms, fin ms, tokens,
+  // indice de compte], à plat. Début = ligne horodatée précédente du fichier.
+  const pulseEvents = [];
+  const accountIndex = new Map(ACCOUNTS.map((a, i) => [a.id, i]));
+
   // Sessions principales d'abord : les sous-agents ont besoin de leur chronologie.
   const isSub = f => f.includes('/subagents/');
   files = [...files.filter(f => !isSub(f)), ...files.filter(isSub)];
@@ -329,7 +338,12 @@ function computeStats(files) {
     let owner = null;
     const timeline = [];
     let pendingOwner = null;
+    let lastTs = null;
     for (const e of entries) {
+      // Début d'un appel = dernière requête (ligne user : prompt ou résultat d'outil,
+      // ou api-request) ; les lignes attachment/progress, écrites après, sont ignorées.
+      if (e.type === 'assistant' && e.message?.usage) e.prevTs = lastTs;
+      if (e.timestamp && (e.type === 'user' || e.type === 'api-request' || e.type === 'assistant')) lastTs = e.timestamp;
       if (e.type === 'session-owner') {
         owner = accountOf(e.accountUuid);
         pendingOwner = owner;
@@ -390,6 +404,12 @@ function computeStats(files) {
 
       // Intensité : input + écritures de cache + output (lectures exclues).
       const addedTotal = addedInput + addedCacheCreation + addedOutput;
+      if (addedTotal > 0) {
+        const end = msgDate.getTime();
+        const prev = msg.prevTs ? Date.parse(msg.prevTs) : NaN;
+        const start = Number.isFinite(prev) ? Math.min(end, Math.max(prev, end - PULSE_MAX_CALL_MS)) : end;
+        pulseEvents.push(start, end, addedTotal, accountIndex.get(msg.account) ?? 0);
+      }
       if (addedTotal > 0 || addedCost > 0) {
         const day = msgDate.toISOString().split('T')[0];
         for (const b of buckets) addDay(b.dailyModelTokens, day, model, addedTotal, addedCost);
@@ -470,11 +490,70 @@ function computeStats(files) {
     totalSpeculationTimeSavedMs,
     // Traçabilité de l'ingestion snapshot VM (champ ignoré par StatsReader).
     vmSnapshotIngested: vmSnapshot,
+    // Record de débit (tokens/s) : échelle absolue du VU-mètre de la pulsation.
+    pulseRecord: computePulseRecord(pulseEvents, perAccount ? ACCOUNTS.map(a => a.id) : []),
   };
   // Même structure par compte (panneaux étendus de Claude Island : C / M / Σ).
   if (perAccount) {
     out.byAccount = Object.fromEntries([...perAccount].map(([id, b]) => [id, serializeBucket(b)]));
   }
+  return out;
+}
+
+// ── Pulsation : record de débit ────────────────────────────────────
+// Même calcul que PulseMonitor (Claude Island) : tokens de chaque appel étalés
+// sur sa durée, grille de barres de 2 s alignée sur l'horloge, débit = moyenne
+// glissante sur 20 s (10 barres). Record = maximum jamais atteint, par périmètre.
+const PULSE_BUCKET_MS = 2000;
+const PULSE_WINDOW_BUCKETS = 10;
+const PULSE_MAX_CALL_MS = 5 * 60 * 1000;
+
+function computePulseRecord(ev, accountIds) {
+  const nAcc = accountIds.length;
+  const scopes = nAcc + 1;               // comptes, puis Σ
+  const best = Array.from({ length: scopes }, () => ({ rate: 0, at: null }));
+  // Traitement par jour (UTC) de fin d'appel : une grille d'une journée
+  // (+ durée maximale d'un appel en tête) suffit.
+  const byDay = new Map();
+  for (let i = 0; i < ev.length; i += 4) {
+    const d = Math.floor(ev[i + 1] / 86400000);
+    let list = byDay.get(d);
+    if (!list) byDay.set(d, list = []);
+    list.push(i);
+  }
+  const n = Math.ceil((86400000 + PULSE_MAX_CALL_MS) / PULSE_BUCKET_MS) + 1;
+  const grids = Array.from({ length: scopes }, () => new Float64Array(n));
+  const spread = (g, base, s, e, tok) => {
+    const lo = Math.floor((s - base) / PULSE_BUCKET_MS), hi = Math.floor((e - base) / PULSE_BUCKET_MS);
+    if (e - s < 1 || lo === hi) { g[hi] += tok; return; }
+    for (let b = lo; b <= hi; b++) {
+      const a = base + b * PULSE_BUCKET_MS;
+      const overlap = Math.min(a + PULSE_BUCKET_MS, e) - Math.max(a, s);
+      if (overlap > 0) g[b] += tok * overlap / (e - s);
+    }
+  };
+  for (const [d, idxs] of byDay) {
+    const base = d * 86400000 - PULSE_MAX_CALL_MS;
+    for (const g of grids) g.fill(0);
+    for (const i of idxs) {
+      const s = ev[i], e = ev[i + 1], tok = ev[i + 2], a = ev[i + 3];
+      if (nAcc) spread(grids[a], base, s, e, tok);
+      spread(grids[nAcc], base, s, e, tok);
+    }
+    for (let k = 0; k < scopes; k++) {
+      const g = grids[k];
+      let sum = 0;
+      for (let b = 0; b < n; b++) {
+        sum += g[b];
+        if (b >= PULSE_WINDOW_BUCKETS) sum -= g[b - PULSE_WINDOW_BUCKETS];
+        const rate = sum / (PULSE_WINDOW_BUCKETS * PULSE_BUCKET_MS / 1000);
+        if (rate > best[k].rate) best[k] = { rate, at: base + (b + 1) * PULSE_BUCKET_MS };
+      }
+    }
+  }
+  const fmt = r => ({ rate: Math.round(r.rate * 10) / 10, at: r.at ? new Date(r.at).toISOString() : null });
+  const out = { bucketSeconds: PULSE_BUCKET_MS / 1000, windowSeconds: PULSE_WINDOW_BUCKETS * PULSE_BUCKET_MS / 1000, all: fmt(best[nAcc]) };
+  if (nAcc) out.byAccount = Object.fromEntries(accountIds.map((id, i) => [id, fmt(best[i])]));
   return out;
 }
 
@@ -624,6 +703,64 @@ function saveCacheToFile(data, path) {
   }
 }
 
+// ── Archive des jours consolidés ───────────────────────────────────
+
+function dayTokens(m) {
+  return m ? Object.values(m.tokensByModel || {}).reduce((s, v) => s + v, 0) : 0;
+}
+
+/// Fusionne une tranche (Σ ou un compte) avec son archive : retourne
+/// l'archive mise à jour et réécrit dailyActivity / dailyModelTokens.
+function mergeSlice(slice, archived) {
+  const days = new Map(Object.entries(archived || {}));
+  const fresh = new Map();
+  for (const a of slice.dailyActivity) fresh.set(a.date, { activity: a, modelTokens: null });
+  for (const m of slice.dailyModelTokens) {
+    const d = fresh.get(m.date) || { activity: { date: m.date, messageCount: 0, sessionCount: 0, toolCallCount: 0 }, modelTokens: null };
+    d.modelTokens = m;
+    fresh.set(m.date, d);
+  }
+  let restored = 0;
+  for (const [date, d] of fresh) {
+    const old = days.get(date);
+    // Le recalcul l'emporte sauf s'il a perdu des tokens (transcripts disparus).
+    if (!old || dayTokens(d.modelTokens) >= dayTokens(old.modelTokens)) days.set(date, d);
+  }
+  for (const date of days.keys()) if (!fresh.has(date)) restored++;
+  const sorted = [...days.entries()].sort(([x], [y]) => x.localeCompare(y));
+  slice.dailyActivity = sorted.map(([, d]) => d.activity);
+  slice.dailyModelTokens = sorted.filter(([, d]) => d.modelTokens).map(([, d]) => d.modelTokens);
+  return { archive: Object.fromEntries(sorted), restored };
+}
+
+function mergeDailyArchive(cache) {
+  let archive = { version: 1, all: {}, byAccount: {} };
+  if (existsSync(DAILY_ARCHIVE_FILE)) {
+    try { archive = JSON.parse(readFileSync(DAILY_ARCHIVE_FILE, 'utf-8')); }
+    catch (e) {
+      // Archive illisible : ne jamais l'écraser (elle peut être la seule trace).
+      console.error(`Archive des jours illisible, non modifiée : ${e.message}`);
+      return 0;
+    }
+  }
+  const all = mergeSlice(cache, archive.all);
+  const byAccount = { ...(archive.byAccount || {}) };
+  for (const [id, slice] of Object.entries(cache.byAccount || {})) {
+    byAccount[id] = mergeSlice(slice, byAccount[id]).archive;
+  }
+  const dir = join(homedir(), '.claude-island');
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  const tmp = `${DAILY_ARCHIVE_FILE}.${randomBytes(8).toString('hex')}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify({ version: 1, updated: new Date().toISOString(), all: all.archive, byAccount }), { encoding: 'utf-8', mode: 0o600 });
+    renameSync(tmp, DAILY_ARCHIVE_FILE);
+  } catch (e) {
+    try { unlinkSync(tmp); } catch {}
+    console.error(`Archive des jours non écrite : ${e.message}`);
+  }
+  return all.restored;
+}
+
 // ── Main ──────────────────────────────────────────────────────────
 
 const files = findSessionFiles();
@@ -633,6 +770,7 @@ if (files.length === 0) {
 }
 
 const cache = computeStats(files);
+const restoredDays = mergeDailyArchive(cache);
 saveCacheToFile(cache, CACHE_FILE);
 const snapInfo = cache.vmSnapshotIngested
   ? `, snapshot VM: +${cache.vmSnapshotIngested.sessions} sids purgés / ${(cache.vmSnapshotIngested.tokens / 1e6).toFixed(2)}M tokens (≈ ${cache.vmSnapshotIngested.estimatedCostUSD.toFixed(0)} $ estimés)`
@@ -640,4 +778,5 @@ const snapInfo = cache.vmSnapshotIngested
 if (cache.unpricedModels.length) {
   console.error(`Modèles sans tarif (coût compté 0) : ${cache.unpricedModels.join(', ')}`);
 }
+if (restoredDays) console.log(`Archive des jours : ${restoredDays} jour(s) réinjecté(s) (absents des transcripts).`);
 console.log(`→ ${cache.totalSessions} sessions, ${cache.totalMessages} messages, coût API ≈ ${cache.totalCostUSD.toFixed(0)} $, lastComputedDate: ${cache.lastComputedDate}${snapInfo}`);

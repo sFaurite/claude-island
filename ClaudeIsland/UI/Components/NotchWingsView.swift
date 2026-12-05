@@ -130,6 +130,7 @@ final class NotchWingsController: ObservableObject {
 enum WingSection: Equatable {
     case rateLimitFable, rateLimit5h, rateLimit7j, overage
     case heatmap, tokensAllTime, tokensToday, daily, record
+    case pulse
 
     /// Map from element id to WingSection
     static func from(elementId: String) -> WingSection? {
@@ -142,6 +143,7 @@ enum WingSection: Equatable {
         case "tokensToday":   return .tokensToday
         case "lastDay":       return .daily
         case "record":        return .record
+        case "pulse":         return .pulse
         default:              return nil
         }
     }
@@ -167,6 +169,8 @@ enum WingSection: Equatable {
             return elements.first(where: { $0.id == "lastDay" })?.side == .left
         case .record:
             return elements.first(where: { $0.id == "record" })?.side == .left
+        case .pulse:
+            return elements.first(where: { $0.id == "pulse" })?.side == .left
         }
     }
 }
@@ -206,6 +210,27 @@ struct NotchWingsView: View {
     /// et les compteurs des ailes et tous les panneaux étendus ; les barres de quota
     /// de l'encoche restent, elles, toujours affichées pour tous les comptes.
     @AppStorage("statsScope") private var statsScope: String = "all"
+    /// Panneau de la pulsation : largeur choisie à la poignée (bornée à la place disponible).
+    @AppStorage("pulsePanelWidth") private var pulsePanelWidth: Double = Double(PulseDetailPanel.defaultWidth)
+    /// Panneau heatmap : largeur choisie à la poignée (0 = tout l'historique, borné à la place).
+    @AppStorage("heatmapPanelWidth") private var heatmapPanelWidth: Double = 0
+    @State private var heatmapDragWidth: CGFloat?
+    @State private var heatmapHover: HeatmapHover?
+    /// Position des panneaux déplacés (décalage x,y par section, JSON) et panneaux
+    /// en pleine largeur (sections séparées par des virgules).
+    @AppStorage("wingPanelOffsets") private var panelOffsetsRaw: String = ""
+    @AppStorage("maximizedWingPanels") private var maximizedRaw: String = ""
+    /// Décalage provisoire pendant le déplacement d'un panneau
+    @State private var panelDrag: CGSize?
+    @State private var panelDragStart: CGSize?
+    /// Taille du panneau ouvert (colonne d'onglets comprise), pour borner le déplacement
+    @State private var panelSize: CGSize = .zero
+    @State private var panelControlsHovered = false
+    /// Pendant un redimensionnement : glissement horizontal qui garde fixe le bord
+    /// opposé à la poignée tirée (le panneau est ancré côté encoche).
+    @State private var resizeShift: CGFloat = 0
+    /// Largeur de la vue entière (pour borner les panneaux redimensionnables).
+    @State private var totalWidth: CGFloat = 0
     /// En-tête du tableau de projection survolé (bulle d'aide).
     @State private var hoveredProjectionHeader: Int?
     @AppStorage("wingsElements") private var wingsElementsData: Data = {
@@ -226,11 +251,14 @@ struct NotchWingsView: View {
     private var wingFont: Font { Font.system(size: fontSize, weight: .medium, design: .monospaced) }
     private var smallFont: Font { Font.system(size: fontSize - 1, weight: .medium, design: .monospaced) }
     private var boldFont: Font { Font.system(size: fontSize - 1, weight: .bold, design: .monospaced) }
-    private let wingPadding: CGFloat = 8
+    private let wingPadding: CGFloat = 6
+    /// Marge extérieure de la vue et espace réservé de part et d'autre de l'encoche.
+    private let outerPadding: CGFloat = 5
+    private let notchGap: CGFloat = 10
     private let wingCornerRadius: CGFloat = 6
     private var detailPanelHeight: CGFloat {
         guard let section = expandedSection else { return 108 }
-        let base = basePanelHeight(section)
+        let base = basePanelHeight(section) + panelOffset(section).height
         // Sélecteur en onglets verticaux sur le bord droit : il n'ajoute pas de hauteur,
         // il en impose seulement un minimum.
         return showsScopeSwitch(section) ? max(base, scopeSwitchHeight) : base
@@ -247,6 +275,10 @@ struct NotchWingsView: View {
             // Marges, titre, onglets, 2 lignes de bascules, pastilles, synthèse
             // (6 intervalles de 8), corps (histogramme ou graphe)
             return 6 * fontSize + 108 + ModelUsageStyle.bodyHeight(fontSize: fontSize, graph: modelStyle == "graph")
+        case .pulse:
+            return PulseDetailPanel.height(fontSize: fontSize, width: pulseWidth)
+        case .heatmap:
+            return heatmapPanelHeight
         case .tokensAllTime:
             // Bloc de base + onglets + tableau de projection (titre, en-tête,
             // 3 lignes) + graphe de tendance (légende, 90 pt, note)
@@ -262,8 +294,8 @@ struct NotchWingsView: View {
             if layout.showLeft {
                 VStack(alignment: .trailing, spacing: 4) {
                     leftWingBar
-                    if let section = expandedSection, section.isLeft(in: wingsElements) {
-                        leftDetailPanel(for: section)
+                    if let section = expandedSection, section.isLeft(in: wingsElements), !isMaximized(section) {
+                        placedPanel(for: section)
                             .transition(.asymmetric(
                                 insertion: .move(edge: .top).combined(with: .opacity),
                                 removal: .opacity
@@ -278,14 +310,14 @@ struct NotchWingsView: View {
             }
 
             Color.clear
-                .frame(width: notchWidth + 16, height: height)
+                .frame(width: notchWidth + notchGap, height: height)
                 .allowsHitTesting(false)
 
             if layout.showRight {
                 VStack(alignment: .leading, spacing: 4) {
                     rightWingBar
-                    if let section = expandedSection, !section.isLeft(in: wingsElements) {
-                        rightDetailPanel(for: section)
+                    if let section = expandedSection, !section.isLeft(in: wingsElements), !isMaximized(section) {
+                        placedPanel(for: section)
                             .transition(.asymmetric(
                                 insertion: .move(edge: .top).combined(with: .opacity),
                                 removal: .opacity
@@ -299,7 +331,15 @@ struct NotchWingsView: View {
                     .allowsHitTesting(false)
             }
         }
-        .padding(.horizontal, 8)
+        // Panneau en pleine largeur : sous les deux ailes, encoche comprise.
+        .overlay(alignment: .top) {
+            if let section = expandedSection, isMaximized(section) {
+                detailPanel(for: section)
+                    .padding(.top, height + 4)
+                    .transition(.opacity)
+            }
+        }
+        .padding(.horizontal, outerPadding)
         .background(alignment: .top) {
             Color.black
                 .frame(height: height)
@@ -319,10 +359,176 @@ struct NotchWingsView: View {
         .onChange(of: statsScope) { _, _ in
             if expandedSection != nil { expandedHeight = detailPanelHeight + 8 }
         }
+        .onChange(of: pulseWidth) { _, _ in
+            if expandedSection == .pulse { expandedHeight = detailPanelHeight + 8 }
+        }
+        .onChange(of: panelDrag) { _, _ in
+            if expandedSection != nil { expandedHeight = detailPanelHeight + 8 }
+        }
+        .onChange(of: panelOffsetsRaw) { _, _ in
+            if expandedSection != nil { expandedHeight = detailPanelHeight + 8 }
+        }
+        .onChange(of: maximizedRaw) { _, _ in
+            if expandedSection != nil { expandedHeight = detailPanelHeight + 8 }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { totalWidth = $0 }
 
     }
 
     // MARK: - Toggle
+
+
+    private var pulseWidth: CGFloat {
+        if isMaximized(.pulse) { return max(PulseDetailPanel.minWidth, fullPanelWidth) }
+        return min(max(PulseDetailPanel.minWidth, CGFloat(pulsePanelWidth)), max(PulseDetailPanel.minWidth, fullPanelWidth))
+    }
+
+    // MARK: - Déplacement et pleine largeur des panneaux
+
+    /// Colonne d'onglets de compte accolée aux panneaux
+    private static let scopeSwitchWidth: CGFloat = 30
+
+    /// Largeur d'un panneau en pleine largeur (hors colonne d'onglets)
+    private var fullPanelWidth: CGFloat {
+        totalWidth - 2 * outerPadding - (multiAccount ? Self.scopeSwitchWidth : 0)
+    }
+
+    /// Place d'un côté de l'encoche
+    private var sideWidth: CGFloat {
+        (totalWidth - 2 * outerPadding - (notchWidth + notchGap)) / 2
+    }
+
+    private static func key(_ section: WingSection) -> String { "\(section)" }
+
+    /// Seuls les panneaux redimensionnables passent en pleine largeur.
+    private func isMaximizable(_ section: WingSection) -> Bool { section == .pulse || section == .heatmap }
+
+    private func isMaximized(_ section: WingSection) -> Bool {
+        isMaximizable(section) && maximizedRaw.split(separator: ",").contains(Substring(Self.key(section)))
+    }
+
+    private func toggleMaximized(_ section: WingSection) {
+        var set = Set(maximizedRaw.split(separator: ",").map(String.init))
+        let k = Self.key(section)
+        if set.contains(k) { set.remove(k) } else { set.insert(k) }
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            maximizedRaw = set.sorted().joined(separator: ",")
+        }
+    }
+
+    private var storedOffsets: [String: [Double]] {
+        (try? JSONDecoder().decode([String: [Double]].self, from: Data(panelOffsetsRaw.utf8))) ?? [:]
+    }
+
+    /// Décalage du panneau (provisoire pendant le déplacement), borné à l'écran :
+    /// à l'horizontale d'un bord à l'autre (sous l'encoche et l'autre aile compris),
+    /// vers le bas seulement.
+    private func panelOffset(_ section: WingSection) -> CGSize {
+        guard !isMaximized(section) else { return .zero }
+        let stored = storedOffsets[Self.key(section)].map { CGSize(width: $0.first ?? 0, height: $0.last ?? 0) } ?? .zero
+        let base = panelDrag ?? stored
+        return clampOffset(CGSize(width: base.width + resizeShift, height: base.height), section: section)
+    }
+
+    /// Suivi d'un redimensionnement : le bord tiré suit la souris, l'autre reste
+    /// en place. Panneau gauche ancré par son bord droit (poignée droite : on le
+    /// glisse d'autant), panneau droit par son bord gauche (poignée gauche).
+    private func liveResize(_ section: WingSection, committedWidth: CGFloat) -> (CGFloat?, Bool) -> Void {
+        { width, leading in
+            let anchoredRight = section.isLeft(in: wingsElements)
+            if let width {
+                let d = width - committedWidth
+                resizeShift = anchoredRight ? (leading ? 0 : d) : (leading ? -d : 0)
+            } else {
+                let off = panelOffset(section)
+                resizeShift = 0
+                storeOffset(off, for: section)
+            }
+        }
+    }
+
+    private func clampOffset(_ offset: CGSize, section: WingSection) -> CGSize {
+        // Repère : la largeur utile de la vue (marges ôtées). Panneau gauche collé à
+        // l'encoche par son bord droit (en sideWidth), panneau droit par son bord
+        // gauche (en full − sideWidth).
+        // Bord gauche du panneau (L) borné à [0, full − largeur].
+        let full = totalWidth - 2 * outerPadding
+        let w = min(panelSize.width, full)
+        let x: CGFloat
+        if section.isLeft(in: wingsElements) {
+            // L = sideWidth − w + x
+            x = min(full - sideWidth, max(w - sideWidth, offset.width))
+        } else {
+            // L = full − sideWidth + x
+            x = min(sideWidth - w, max(sideWidth - full, offset.width))
+        }
+        let maxDown = (NSScreen.main?.frame.height ?? 900) * 0.6
+        return CGSize(width: x.rounded(), height: min(maxDown, max(0, offset.height)).rounded())
+    }
+
+    private func storeOffset(_ offset: CGSize, for section: WingSection) {
+        var all = storedOffsets
+        if offset == .zero { all.removeValue(forKey: Self.key(section)) }
+        else { all[Self.key(section)] = [offset.width, offset.height] }
+        panelOffsetsRaw = (try? String(data: JSONEncoder().encode(all), encoding: .utf8)) ?? ""
+    }
+
+    /// Panneau sous son aile, à sa position choisie.
+    private func placedPanel(for section: WingSection) -> some View {
+        detailPanel(for: section)
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { panelSize = $0 }
+            .offset(panelOffset(section))
+    }
+
+    /// Pastille en haut du panneau : poignée de déplacement (double-clic : position
+    /// d'origine) et, pour les panneaux redimensionnables, pleine largeur / retour.
+    private func panelControls(for section: WingSection) -> some View {
+        let maximized = isMaximized(section)
+        return HStack(spacing: 6) {
+            if !maximized {
+                Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
+                    .frame(width: 14, height: 12)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                            .onChanged { value in
+                                let start = panelDragStart ?? panelOffset(section)
+                                panelDragStart = start
+                                panelDrag = clampOffset(CGSize(width: start.width + value.translation.width,
+                                                               height: start.height + value.translation.height),
+                                                        section: section)
+                            }
+                            .onEnded { _ in
+                                if let off = panelDrag { storeOffset(off, for: section) }
+                                panelDrag = nil
+                                panelDragStart = nil
+                            }
+                    )
+                    .simultaneousGesture(TapGesture(count: 2).onEnded {
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                            storeOffset(.zero, for: section)
+                        }
+                    })
+                    .onHover { inside in
+                        if inside { NSCursor.openHand.push() } else { NSCursor.pop() }
+                    }
+                    .help("Glisser pour déplacer le panneau · double-clic : position d'origine")
+            }
+            if isMaximizable(section) {
+                Image(systemName: maximized ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .frame(width: 14, height: 12)
+                    .contentShape(Rectangle())
+                    .onTapGesture { toggleMaximized(section) }
+                    .help(maximized ? "Revenir à la taille précédente" : "Pleine largeur")
+            }
+        }
+        .font(.system(size: 8, weight: .bold))
+        .foregroundColor(.white.opacity(panelControlsHovered || panelDrag != nil ? 0.85 : 0.35))
+        .padding(.horizontal, 5)
+        .background(Capsule().fill(.white.opacity(panelControlsHovered ? 0.14 : 0.06)))
+        .onHover { panelControlsHovered = $0 }
+        .padding(.top, 2)
+    }
 
     private func toggleSection(_ section: WingSection) {
         if expandedSection == section {
@@ -346,7 +552,7 @@ struct NotchWingsView: View {
     private let staleThreshold: TimeInterval = 600 // 10 minutes
 
     private var leftWingBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             dynamicWingContent(for: .left)
         }
         .padding(.horizontal, wingPadding)
@@ -359,7 +565,7 @@ struct NotchWingsView: View {
     // MARK: - Right Wing Bar (Heatmap + Stats)
 
     private var rightWingBar: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             dynamicWingContent(for: .right)
         }
         .padding(.horizontal, wingPadding)
@@ -401,8 +607,8 @@ struct NotchWingsView: View {
             let firstStatsID = renderedElements.first(where: { Self.statsElementIDs.contains($0.id) })?.id
             ForEach(Array(renderedElements.enumerated()), id: \.element.id) { index, element in
                 if index > 0 {
-                    // Separator: vertical bar after heatmap, dot between others
-                    if element.id == "heatmap" || (index > 0 && renderedElements[index - 1].id == "heatmap") {
+                    // Separator: vertical bar around heatmap / pulse, dot between others
+                    if Self.graphElementIDs.contains(element.id) || Self.graphElementIDs.contains(renderedElements[index - 1].id) {
                         Rectangle().fill(.white.opacity(0.15)).frame(width: 1, height: 20)
                             .allowsHitTesting(false)
                     } else {
@@ -413,6 +619,7 @@ struct NotchWingsView: View {
                     }
                 }
 
+                Group {
                 if multi && Self.quotaElementIDs.contains(element.id) {
                     quotaRows(visibleElements.filter { Self.quotaElementIDs.contains($0.id) })
                 } else if Self.statsElementIDs.contains(element.id) {
@@ -436,6 +643,10 @@ struct NotchWingsView: View {
                 } else {
                     wingElementView(for: element, stats: scopedStats)
                 }
+                }
+                // Taille naturelle pour tous, sauf la heatmap : elle prend la place
+                // restante dans l'aile (semaines anciennes masquées si besoin).
+                .fixedSize(horizontal: element.id != "heatmap", vertical: false)
             }
 
             // Overage pill (always follows rate limits if present on this side)
@@ -462,6 +673,8 @@ struct NotchWingsView: View {
     // MARK: - Comptes supplémentaires
 
     private static let quotaElementIDs: Set<String> = ["fable", "5h", "7j"]
+    /// Éléments graphiques, séparés de leurs voisins par un trait vertical.
+    private static let graphElementIDs: Set<String> = ["heatmap", "pulse"]
     private static let statsElementIDs: Set<String> = ["heatmap", "tokensAllTime", "tokensToday", "lastDay", "record"]
 
     /// Au moins un compte supplémentaire a un quota à montrer (connecté ou en démo).
@@ -499,7 +712,7 @@ struct NotchWingsView: View {
         }
         let anyOverage = rows.contains { ($0.data?.overageUtilization ?? 0) > 0 }
 
-        return HStack(spacing: 6) {
+        return HStack(spacing: 5) {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(rows) { row in
                     HStack(spacing: 2) {
@@ -640,18 +853,21 @@ struct NotchWingsView: View {
         switch id {
         case "fable":
             if let util = rl.fableUtilization, let reset = rl.fableReset {
-                rateLimitPillBody(utilization: util, reset: reset, forceUnit: .days, windowSeconds: 7 * 86400)
+                rateLimitPillBody(utilization: util, reset: reset, forceUnit: .days, windowSeconds: 7 * 86400,
+                                  combined: combinedQuota("fable", account: account))
                     .contentShape(Rectangle())
                     .onTapGesture { toggleQuota(.rateLimitFable, account: account) }
             }
         case "5h":
             if let util = rl.fiveHourUtilization, let reset = rl.fiveHourReset {
-                rateLimitPillBody(utilization: util, reset: reset, forceUnit: nil, windowSeconds: 5 * 3600)
+                rateLimitPillBody(utilization: util, reset: reset, forceUnit: nil, windowSeconds: 5 * 3600,
+                                  combined: combinedQuota("5h", account: account))
                     .contentShape(Rectangle())
                     .onTapGesture { toggleQuota(.rateLimit5h, account: account) }
             }
         case "7j":
-            rateLimitPillBody(utilization: rl.sevenDayUtilization, reset: rl.sevenDayReset, forceUnit: .days, windowSeconds: 7 * 86400)
+            rateLimitPillBody(utilization: rl.sevenDayUtilization, reset: rl.sevenDayReset, forceUnit: .days, windowSeconds: 7 * 86400,
+                              combined: combinedQuota("7j", account: account))
                 .contentShape(Rectangle())
                 .onTapGesture { toggleQuota(.rateLimit7j, account: account) }
         default:
@@ -824,6 +1040,10 @@ struct NotchWingsView: View {
     @ViewBuilder
     private func wingElementView(for element: WingElement, stats: DailyStats?) -> some View {
         switch element.id {
+        case "pulse":
+            PulseWingView(scope: multiAccount ? statsScope : "all", height: height, fontSize: fontSize)
+                .contentShape(Rectangle())
+                .onTapGesture { toggleSection(.pulse) }
         case "fable", "5h", "7j":
             if let rl = rateLimits {
                 quotaPill(element.id, data: rl, account: nil)
@@ -882,11 +1102,8 @@ struct NotchWingsView: View {
     // MARK: - Left Detail Panel
 
     @ViewBuilder
-    private func leftDetailPanel(for section: WingSection) -> some View {
-        detailPanel(for: section)
-    }
-
-    private func rateLimitDetail(title: String, utilization: Double, reset: Date, windowSeconds: TimeInterval) -> some View {
+    private func rateLimitDetail(title: String, utilization: Double, reset: Date, windowSeconds: TimeInterval,
+                                 pool: PoolPace? = nil) -> some View {
         let timeRemaining = max(0, reset.timeIntervalSinceNow)
         let elapsed = windowSeconds - timeRemaining
         let expectedUtil = min(1.0, max(0, elapsed / windowSeconds))
@@ -941,6 +1158,10 @@ struct NotchWingsView: View {
                 .font(smallFont).foregroundColor(.white.opacity(0.4))
 
             paceSummary(utilization: utilization, expected: expectedUtil, weekday: weekdayUtil, office: officeUtil)
+
+            if let pool {
+                poolSummary(pool)
+            }
         }
         .padding(10)
         .background(wingBackground)
@@ -977,6 +1198,26 @@ struct NotchWingsView: View {
         }
     }
 
+    /// Réserve commune : tient-on jusqu'aux resets avec tous les comptes ?
+    private func poolSummary(_ pool: PoolPace) -> some View {
+        let fr = Locale(identifier: "fr_FR")
+        let level = Self.poolLevel(pool.ratio)
+        let rate = (pool.perDay * 100).formatted(.number.precision(.fractionLength(0)).locale(fr))
+        let text: String
+        if let date = pool.exhaustion {
+            text = "Σ \(pool.accounts) comptes · \(rate) %/j · épuisés " + formatExactResetDateTime(date)
+        } else {
+            let pct = (pool.ratio * 100).formatted(.number.precision(.fractionLength(0)).locale(fr))
+            text = "Σ \(pool.accounts) comptes · \(rate) %/j · réserve utilisée ≤ \(pct) % avant reset"
+        }
+        return Text(text)
+            .font(smallFont)
+            .foregroundColor(Self.levelColor(level).opacity(0.85))
+            .help("Réserve commune : rythme cumulé de tous les comptes (part d'un quota par jour), "
+                  + "projeté sur une fenêtre en tenant compte des resets décalés. "
+                  + "C'est elle qui colore les pourcentages des pastilles.")
+    }
+
     private func overageDetail(utilization: Double) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
@@ -1003,10 +1244,6 @@ struct NotchWingsView: View {
     // MARK: - Right Detail Panel
 
     @ViewBuilder
-    private func rightDetailPanel(for section: WingSection) -> some View {
-        detailPanel(for: section)
-    }
-
     // MARK: - Unified Detail Panel
 
     private func detailPanel(for section: WingSection) -> some View {
@@ -1014,13 +1251,18 @@ struct NotchWingsView: View {
             // Le panneau garde la taille du plus grand périmètre (copies invisibles) :
             // la colonne d'onglets ne bouge pas quand on change de compte.
             ZStack(alignment: .topTrailing) {
-                ForEach(otherScopes, id: \.self) { scope in
-                    panelContent(for: section, scope: scope)
-                        .hidden()
-                        .allowsHitTesting(false)
+                // Pulsation et heatmap : taille calculée, pas besoin de copies (la
+                // pulsation calculerait à la seconde ; la heatmap suit sa poignée).
+                if section != .pulse && section != .heatmap {
+                    ForEach(otherScopes, id: \.self) { scope in
+                        panelContent(for: section, scope: scope)
+                            .hidden()
+                            .allowsHitTesting(false)
+                    }
                 }
                 panelContent(for: section, scope: statsScope)
             }
+            .overlay(alignment: .top) { panelControls(for: section) }
             if showsScopeSwitch(section) {
                 scopeSwitch(for: section)
             }
@@ -1029,7 +1271,7 @@ struct NotchWingsView: View {
 
     @ViewBuilder
     private func panelContent(for section: WingSection, scope: String) -> some View {
-        if !isQuotaSection(section), showsScopeSwitch(section), statsFor(scope) == nil {
+        if !isQuotaSection(section), section != .pulse, showsScopeSwitch(section), statsFor(scope) == nil {
             emptyScopePanel(scope, section: section)
         } else {
             detailPanelBody(for: section, scope: scope)
@@ -1044,15 +1286,15 @@ struct NotchWingsView: View {
         switch section {
         case .rateLimitFable:
             if let rl = detailLimits, let util = rl.fableUtilization, let reset = rl.fableReset {
-                rateLimitDetail(title: "Current week (Fable)" + detailTitleSuffix, utilization: util, reset: reset, windowSeconds: 7 * 86400)
+                rateLimitDetail(title: "Current week (Fable)" + detailTitleSuffix, utilization: util, reset: reset, windowSeconds: 7 * 86400, pool: poolPace("fable"))
             }
         case .rateLimit5h:
             if let rl = detailLimits, let util = rl.fiveHourUtilization, let reset = rl.fiveHourReset {
-                rateLimitDetail(title: "Rate Limit 5h" + detailTitleSuffix, utilization: util, reset: reset, windowSeconds: 5 * 3600)
+                rateLimitDetail(title: "Rate Limit 5h" + detailTitleSuffix, utilization: util, reset: reset, windowSeconds: 5 * 3600, pool: poolPace("5h"))
             }
         case .rateLimit7j:
             if let rl = detailLimits {
-                rateLimitDetail(title: "Rate Limit 7j" + detailTitleSuffix, utilization: rl.sevenDayUtilization, reset: rl.sevenDayReset, windowSeconds: 7 * 86400)
+                rateLimitDetail(title: "Rate Limit 7j" + detailTitleSuffix, utilization: rl.sevenDayUtilization, reset: rl.sevenDayReset, windowSeconds: 7 * 86400, pool: poolPace("7j"))
             }
         case .overage:
             if let rl = detailLimits {
@@ -1078,11 +1320,67 @@ struct NotchWingsView: View {
             if let st = stats {
                 recordDetail(st)
             }
+        case .pulse:
+            PulseDetailPanel(scope: multiAccount ? scope : "all", fontSize: fontSize, multiAccount: multiAccount,
+                             width: pulseWidth, maxWidth: max(PulseDetailPanel.minWidth, fullPanelWidth),
+                             onResize: { pulsePanelWidth = Double($0) },
+                             resizable: !isMaximized(.pulse),
+                             onLiveResize: liveResize(.pulse, committedWidth: pulseWidth))
+                .background(wingBackground)
+                .clipShape(RoundedRectangle(cornerRadius: wingCornerRadius))
         }
     }
 
+    // MARK: - Panneau heatmap (redimensionnable, défilant)
+
+    private static let heatmapCell: CGFloat = 8
+    private static let heatmapGap: CGFloat = 1.5
+    private static let heatmapStep = heatmapCell + heatmapGap
+    private static let heatmapPadH: CGFloat = 12
+    private static let heatmapPadV: CGFloat = 10
+    /// Colonne des jours (L, Ma…) et son espacement
+    private static let heatmapLabels: CGFloat = 14 + 4
+    /// Sous la grille : place de l'ascenseur horizontal (en surimpression)
+    private static let heatmapScrollerPad: CGFloat = 10
+    private static let heatmapCaption: CGFloat = 28
+    private static let heatmapMinWidth: CGFloat = 320
+
+    /// Nombre de semaines (colonnes) de l'historique, du lundi du premier jour au dernier.
+    private static func heatmapWeeks(_ entries: [HeatmapEntry]) -> Int {
+        guard let first = entries.map(\.date).min(), let last = entries.map(\.date).max() else { return 0 }
+        let calendar = Calendar.current
+        let firstDay = calendar.startOfDay(for: first)
+        let monday = calendar.date(byAdding: .day, value: -((calendar.component(.weekday, from: firstDay) + 5) % 7),
+                                   to: firstDay) ?? firstDay
+        let days = calendar.dateComponents([.day], from: monday, to: calendar.startOfDay(for: last)).day ?? 0
+        return days / 7 + 1
+    }
+
+    /// Largeur qui montre tout l'historique du plus long périmètre (largeur par défaut).
+    private var heatmapNaturalWidth: CGFloat {
+        let weeks = allScopes.compactMap { statsFor($0).map { Self.heatmapWeeks($0.heatmapEntries) } }.max() ?? 0
+        return (2 * Self.heatmapPadH + Self.heatmapLabels + CGFloat(weeks) * Self.heatmapStep + 1).rounded(.up)
+    }
+
+    /// Largeur mémorisée (0 = par défaut : tout l'historique), bornée à la place sous l'aile.
+    private var heatmapWidth: CGFloat {
+        if isMaximized(.heatmap) { return max(Self.heatmapMinWidth, fullPanelWidth) }
+        let wanted = heatmapPanelWidth > 0 ? CGFloat(heatmapPanelWidth) : heatmapNaturalWidth
+        return min(max(Self.heatmapMinWidth, wanted), max(Self.heatmapMinWidth, fullPanelWidth))
+    }
+
+    private var heatmapTitleHeight: CGFloat { fontSize + 8 }
+
+    private var heatmapPanelHeight: CGFloat {
+        2 * Self.heatmapPadV + heatmapTitleHeight + 8
+            + DetailActivityHeatmap.monthRowHeight + DetailActivityHeatmap.monthRowSpacing
+            + 7 * Self.heatmapStep + Self.heatmapScrollerPad + 4 + Self.heatmapCaption
+    }
+
     private func heatmapDetail(_ st: DailyStats) -> some View {
-        VStack(spacing: 8) {
+        let width = heatmapDragWidth ?? heatmapWidth
+        let gridWidth = width - 2 * Self.heatmapPadH - Self.heatmapLabels
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("Activité")
                     .font(.system(size: fontSize, weight: .bold, design: .monospaced))
@@ -1090,29 +1388,74 @@ struct NotchWingsView: View {
                 Spacer()
                 recordMetricToggle
             }
+            .frame(height: heatmapTitleHeight)
 
-            HStack(alignment: .top, spacing: 4) {
-                VStack(spacing: 1.5) {
-                    ForEach(Array(["L", "Ma", "Me", "J", "V", "S", "D"].enumerated()), id: \.offset) { _, day in
-                        Text(day)
-                            .font(.system(size: 8, weight: .medium, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.4))
-                            .frame(width: 14, height: 8)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .top, spacing: 4) {
+                    VStack(spacing: 1.5) {
+                        ForEach(Array(["L", "Ma", "Me", "J", "V", "S", "D"].enumerated()), id: \.offset) { _, day in
+                            Text(day)
+                                .font(.system(size: 8, weight: .medium, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.4))
+                                .frame(width: 14, height: 8)
+                        }
                     }
+                    .padding(.top, DetailActivityHeatmap.monthRowHeight + DetailActivityHeatmap.monthRowSpacing + Self.heatmapGap / 2)
+                    // Tout l'historique, défilable ; ouvert sur les semaines récentes.
+                    ScrollView(.horizontal) {
+                        DetailActivityHeatmap(
+                            entries: st.heatmapEntries,
+                            recordDate: parseDate(st.record(byCost: recordByCost).date),
+                            byCost: recordByCost,
+                            cellSize: Self.heatmapCell,
+                            cellGap: Self.heatmapGap,
+                            hover: $heatmapHover
+                        )
+                        .padding(.bottom, Self.heatmapScrollerPad)
+                        .frame(minWidth: gridWidth, alignment: .leading)
+                    }
+                    .defaultScrollAnchor(.trailing)
+                    .frame(width: gridWidth)
                 }
-                DetailActivityHeatmap(
-                    entries: st.heatmapEntries,
-                    recordDate: parseDate(st.record(byCost: recordByCost).date),
-                    byCost: recordByCost,
-                    cellSize: 8,
-                    cellGap: 1.5
-                )
+                heatmapCaption
             }
         }
-        .padding(.vertical, 10)
-        .padding(.horizontal, 14)
+        .padding(.vertical, Self.heatmapPadV)
+        .padding(.horizontal, Self.heatmapPadH)
+        .frame(width: width, height: heatmapPanelHeight, alignment: .top)
+        .panelResizeHandles(width: heatmapWidth, minWidth: Self.heatmapMinWidth, maxWidth: max(Self.heatmapMinWidth, fullPanelWidth),
+                            dragWidth: $heatmapDragWidth,
+                            onResize: { heatmapPanelWidth = Double($0) },
+                            onReset: { heatmapPanelWidth = 0 },
+                            enabled: !isMaximized(.heatmap),
+                            onLiveResize: liveResize(.heatmap, committedWidth: heatmapWidth))
         .background(wingBackground)
         .clipShape(RoundedRectangle(cornerRadius: wingCornerRadius))
+    }
+
+    /// Légende du jour survolé : date (🏆 si record) puis messages, tokens et coût.
+    private var heatmapCaption: some View {
+        let isRecord = heatmapHover?.isRecord == true
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                Text("🏆")
+                    .font(.system(size: 10))
+                    .opacity(isRecord ? 1 : 0)
+                Text(heatmapHover?.date ?? " ")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundColor(isRecord ? TerminalColors.amber : .white.opacity(0.7))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            Text(heatmapHover?.stats ?? " ")
+                .font(.system(size: 9, weight: .medium, design: .monospaced))
+                .foregroundColor(isRecord ? TerminalColors.amber.opacity(0.7) : .white.opacity(0.5))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .opacity(heatmapHover == nil ? 0 : 1)
+        .frame(height: Self.heatmapCaption, alignment: .topLeading)
+        .animation(.easeOut(duration: 0.15), value: heatmapHover == nil)
     }
 
     private func tokensAllTimeDetail(_ st: DailyStats) -> some View {
@@ -1696,7 +2039,8 @@ struct NotchWingsView: View {
     }
 
     /// Barre, pourcentage et délai de reset (sans libellé).
-    private func rateLimitPillBody(utilization: Double, reset: Date, forceUnit: ResetUnit?, windowSeconds: TimeInterval) -> some View {
+    private func rateLimitPillBody(utilization: Double, reset: Date, forceUnit: ResetUnit?, windowSeconds: TimeInterval,
+                                   combined: CombinedQuota? = nil) -> some View {
         let timeRemaining = max(0, reset.timeIntervalSinceNow)
         let elapsed = windowSeconds - timeRemaining
         let expectedUtil = min(1.0, max(0, elapsed / windowSeconds))
@@ -1705,17 +2049,24 @@ struct NotchWingsView: View {
         let weekdayUtil = weekdayExpectedUtilization(reset: reset, windowSeconds: windowSeconds)
         let officeUtil = officeExpectedUtilization(reset: reset, windowSeconds: windowSeconds)
 
+        // Σ sélectionné (plusieurs comptes) : barre combinée — couleur et repères
+        // disent la réserve commune. Un compte sélectionné : son rythme seul.
+        let level = combined.map { Self.poolLevel($0.pool.ratio) }
+            ?? paceLevel(utilization, expected: expectedUtil, weekday: weekdayUtil, office: officeUtil)
+
         return HStack(spacing: 4) {
-            progressBar(utilization: utilization, expectedUtilization: expectedUtil, secondaryExpected: weekdayUtil, tertiaryExpected: officeUtil)
+            progressBar(utilization: utilization, expectedUtilization: expectedUtil, secondaryExpected: weekdayUtil, tertiaryExpected: officeUtil,
+                        combinedMarks: combined?.marks)
 
             // Le temps de reset (« 1h », « 4j ») suffit à indiquer le compte à
             // rebours ; l'icône ↻ était redondante et a été retirée pour gagner de la place.
             (Text("\(Int(utilization * 100))%")
-                .foregroundColor(paceColor(utilization, expected: expectedUtil, weekday: weekdayUtil, office: officeUtil).opacity(0.9))
+                .foregroundColor(Self.levelColor(level).opacity(0.9))
             + Text(" \(formatResetTime(reset, forceUnit: forceUnit))")
                 .foregroundColor(.white.opacity(0.4)))
                 .font(smallFont)
                 .fixedSize(horizontal: true, vertical: false)
+                .help(combined.map { combinedHelp($0) } ?? "")
         }
     }
 
@@ -1739,21 +2090,27 @@ struct NotchWingsView: View {
     /// Le remplissage est découpé par les repères triés : vert sous le plus bas,
     /// puis jaune / orange / rouge à mesure qu'on franchit les suivants. Sans
     /// repère supplémentaire, le comportement d'origine est conservé.
-    private func progressBar(utilization: Double, expectedUtilization: Double, secondaryExpected: Double? = nil, tertiaryExpected: Double? = nil, barWidth: CGFloat = 40, barHeight: CGFloat = 3) -> some View {
+    /// `combinedMarks` (Σ, plusieurs comptes) : à la place des attendus du compte,
+    /// les niveaux de ce compte où la réserve commune passe en jaune, orange, rouge.
+    private func progressBar(utilization: Double, expectedUtilization: Double, secondaryExpected: Double? = nil, tertiaryExpected: Double? = nil, barWidth: CGFloat = 40, barHeight: CGFloat = 3, combinedMarks: [Double]? = nil) -> some View {
         // Repères (valeur, couleur du tick), dans l'ordre de restriction croissante.
-        var markers: [(value: Double, color: Color)] = [
-            (min(max(0, expectedUtilization), 1.0), TerminalColors.amber)
-        ]
-        if let secondaryExpected {
-            markers.append((min(max(0, secondaryExpected), 1.0), TerminalColors.orange))
-        }
-        if let tertiaryExpected {
-            markers.append((min(max(0, tertiaryExpected), 1.0), TerminalColors.red.opacity(0.9)))
+        var markers: [(value: Double, color: Color)] = []
+        if let combinedMarks {
+            let colors = [TerminalColors.yellow, TerminalColors.orange, TerminalColors.red.opacity(0.9)]
+            markers = zip(combinedMarks, colors).map { (min(max(0, $0), 1.0), $1) }
+        } else {
+            markers.append((min(max(0, expectedUtilization), 1.0), TerminalColors.amber))
+            if let secondaryExpected {
+                markers.append((min(max(0, secondaryExpected), 1.0), TerminalColors.orange))
+            }
+            if let tertiaryExpected {
+                markers.append((min(max(0, tertiaryExpected), 1.0), TerminalColors.red.opacity(0.9)))
+            }
         }
         // Les repères ne sont pas ordonnés entre eux (la nuit, l'attendu heures
         // ouvrées stagne et repasse sous l'attendu hors week-end) : on trie.
         let bounds = markers.map(\.value).sorted()
-        let zones = Self.zoneColors(boundCount: bounds.count)
+        let zones = Self.zoneLevels(boundCount: bounds.count).map(Self.levelColor)
 
         // Segments de remplissage (largeur relative, couleur), du plus bas au plus haut.
         let actual = min(max(0, utilization), 1.0)
@@ -1789,8 +2146,9 @@ struct NotchWingsView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .clipShape(Capsule())
 
-                // Repères : ambre (linéaire), orange (hors week-end), rouge (heures ouvrées)
-                ForEach(markers.indices, id: \.self) { index in
+                // Repères : ambre (linéaire), orange (hors week-end), rouge (heures ouvrées) ;
+                // Σ : seuils de la réserve commune (un seuil hors d'atteinte n'est pas tracé).
+                ForEach(markers.indices.filter { combinedMarks == nil || markers[$0].value < 0.999 }, id: \.self) { index in
                     RoundedRectangle(cornerRadius: 0.5)
                         .fill(markers[index].color)
                         .frame(width: 1, height: barHeight + 2)
@@ -1801,14 +2159,15 @@ struct NotchWingsView: View {
         .frame(width: barWidth, height: barHeight + 2)
     }
 
-    /// Couleurs des `boundCount + 1` zones de remplissage, du plus permissif au
-    /// plus strict. Avec un seul repère on garde le vert/rouge d'origine.
-    private static func zoneColors(boundCount: Int) -> [Color] {
+    /// Niveaux (0 vert, 1 jaune, 2 orange, 3 rouge) des `boundCount + 1` zones de
+    /// remplissage, du plus permissif au plus strict. Avec un seul repère on garde
+    /// le vert/rouge d'origine.
+    private static func zoneLevels(boundCount: Int) -> [Int] {
         switch boundCount {
-        case 0: return [TerminalColors.green]
-        case 1: return [TerminalColors.green, TerminalColors.red]
-        case 2: return [TerminalColors.green, TerminalColors.orange, TerminalColors.red]
-        default: return [TerminalColors.green, TerminalColors.yellow, TerminalColors.orange, TerminalColors.red]
+        case 0: return [0]
+        case 1: return [0, 3]
+        case 2: return [0, 2, 3]
+        default: return [0, 1, 2, 3]
         }
     }
 
@@ -1911,16 +2270,156 @@ struct NotchWingsView: View {
     /// repère le plus haut, orange / jaune selon le nombre de repères franchis,
     /// sinon la couleur par niveau d'utilisation.
     private func paceColor(_ util: Double, expected: Double, weekday: Double?, office: Double? = nil) -> Color {
+        Self.levelColor(paceLevel(util, expected: expected, weekday: weekday, office: office))
+    }
+
+    /// Niveau du rythme propre d'un compte : 0 vert, 1 jaune, 2 orange, 3 rouge.
+    private func paceLevel(_ util: Double, expected: Double, weekday: Double?, office: Double? = nil) -> Int {
         let bounds = [expected, weekday, office].compactMap { $0 }.sorted()
-        guard let highest = bounds.last else { return colorForUtilization(util) }
-        if util > highest { return TerminalColors.red }
+        // Sans repères (fenêtre 5 h) : seuils absolus.
+        guard let highest = bounds.last else { return util < 0.5 ? 0 : util < 0.8 ? 2 : 3 }
+        if util > highest { return 3 }
         switch bounds.filter({ util > $0 }).count {
         // Sous tous les attendus : vert, comme « ✓ Sous le rythme attendu »
         // (les seuils absolus 50/80 % donnaient de l'ambre à 56 % sous le rythme).
-        case 0: return TerminalColors.green
-        case 1 where bounds.count >= 3: return TerminalColors.yellow
-        default: return TerminalColors.orange
+        case 0: return 0
+        case 1 where bounds.count >= 3: return 1
+        default: return 2
         }
+    }
+
+    static func levelColor(_ level: Int) -> Color {
+        switch level {
+        case ...0: return TerminalColors.green
+        case 1: return TerminalColors.yellow
+        case 2: return TerminalColors.orange
+        default: return TerminalColors.red
+        }
+    }
+
+    // MARK: - Réserve commune (plusieurs comptes)
+
+    /// Rythme de l'ensemble des comptes pour un quota : consommation cumulée
+    /// rapportée au temps écoulé, projetée jusqu'à une fenêtre entière en tenant
+    /// compte des resets décalés (un compte remis à zéro rend une fenêtre pleine).
+    struct PoolPace {
+        /// Plus forte part de la capacité disponible consommée à l'un des resets à
+        /// venir (et en fin d'horizon) au rythme actuel : > 1 = blocage prévu.
+        let ratio: Double
+        /// Rythme cumulé, en part d'un quota par jour
+        let perDay: Double
+        /// Date où tous les comptes seraient épuisés au rythme actuel (nil : jamais sur l'horizon)
+        let exhaustion: Date?
+        let accounts: Int
+    }
+
+    /// Barre combinée d'un compte (Σ) : réserve commune et seuils de ce compte.
+    struct CombinedQuota {
+        let pool: PoolPace
+        /// Utilisation de ce compte à laquelle la réserve commune passerait en
+        /// jaune, orange, rouge (autres comptes inchangés)
+        let marks: [Double]
+    }
+
+    private static func poolWindow(_ id: String) -> TimeInterval { id == "5h" ? 5 * 3600 : 7 * 86400 }
+
+    /// Quotas de tous les comptes (compte principal : id nil, comme dans les lignes).
+    private func poolQuotas(_ id: String) -> [(account: String?, u: Double, reset: Date)] {
+        let entries: [(String?, RateLimitData?)] = [(nil, rateLimits)] + otherLimits.map { ($0.account.id, $0.data) }
+        return entries.compactMap { account, data in
+            guard let rl = data else { return nil }
+            switch id {
+            case "fable": return rl.fableUtilization.flatMap { u in rl.fableReset.map { (account, u, $0) } }
+            case "5h": return rl.fiveHourUtilization.flatMap { u in rl.fiveHourReset.map { (account, u, $0) } }
+            default: return (account, rl.sevenDayUtilization, rl.sevenDayReset)
+            }
+        }
+    }
+
+    /// Réserve commune, seulement avec Σ sélectionné et plusieurs comptes.
+    private func poolPace(_ id: String, now: Date = Date()) -> PoolPace? {
+        guard hasOtherAccounts, statsScope == "all" else { return nil }
+        let quotas = poolQuotas(id)
+        guard quotas.count >= 2 else { return nil }
+        return Self.poolPace(quotas.map { ($0.u, $0.reset) }, window: Self.poolWindow(id), now: now)
+    }
+
+    private func combinedQuota(_ id: String, account: String?, now: Date = Date()) -> CombinedQuota? {
+        guard let pool = poolPace(id, now: now) else { return nil }
+        let quotas = poolQuotas(id)
+        guard let index = quotas.firstIndex(where: { $0.account == account }) else { return nil }
+        let window = Self.poolWindow(id)
+        // Le ratio croît avec l'utilisation du compte : dichotomie pour chaque seuil.
+        func ratio(at u: Double) -> Double {
+            var q = quotas.map { ($0.u, $0.reset) }
+            q[index].0 = u
+            return Self.poolPace(q, window: window, now: now).ratio
+        }
+        let marks = Self.poolThresholds.map { target -> Double in
+            if ratio(at: 0) > target { return 0 }
+            if ratio(at: 1) <= target { return 1 }
+            var lo = 0.0, hi = 1.0
+            for _ in 0..<24 {
+                let mid = (lo + hi) / 2
+                if ratio(at: mid) > target { hi = mid } else { lo = mid }
+            }
+            return lo
+        }
+        return CombinedQuota(pool: pool, marks: marks)
+    }
+
+    /// Calcul pur (testable) de la réserve commune.
+    /// Rythme = Σ utilisations ÷ plus long temps écoulé dans les fenêtres en cours
+    /// (temps calendaire : les comptes ont consommé en parallèle, pas bout à bout),
+    /// avec un plancher de 7 % de fenêtre pour ne pas extrapoler quelques heures.
+    /// Puis, d'échéance en échéance (chaque reset, et la fin de l'horizon d'une
+    /// fenêtre) : besoin = rythme × durée, capacité = restes + fenêtres rendues.
+    static func poolPace(_ quotas: [(u: Double, reset: Date)], window: TimeInterval, now: Date) -> PoolPace {
+        let elapsed = quotas.map { min(window, max(0, window - $0.reset.timeIntervalSince(now))) }
+        let rate = quotas.map(\.u).reduce(0, +) / max(elapsed.max() ?? 0, window * 0.07)   // part de quota / s
+        var capacity = quotas.map { max(0, 1 - $0.u) }.reduce(0, +)
+        let horizon = now.addingTimeInterval(window)
+        let resets = quotas.map(\.reset).filter { $0 > now && $0 <= horizon }.sorted()
+        var ratio = 0.0
+        var exhaustion: Date?
+        var previous = now
+        var used = 0.0
+        for checkpoint in resets + [horizon] {
+            let need = rate * checkpoint.timeIntervalSince(now)
+            ratio = max(ratio, capacity > 0 ? need / capacity : (need > 0 ? .infinity : 0))
+            if exhaustion == nil, need > capacity, rate > 0 {
+                exhaustion = previous.addingTimeInterval(max(0, capacity - used) / rate)
+            }
+            used = need
+            previous = checkpoint
+            if checkpoint < horizon { capacity += 1 }   // fenêtre rendue par ce reset
+        }
+        return PoolPace(ratio: ratio, perDay: rate * 86400, exhaustion: exhaustion, accounts: quotas.count)
+    }
+
+    /// Seuils de la réserve commune : jaune, orange, rouge (blocage prévu).
+    static let poolThresholds: [Double] = [0.75, 0.9, 1.0]
+
+    static func poolLevel(_ ratio: Double) -> Int {
+        ratio > poolThresholds[2] ? 3 : ratio > poolThresholds[1] ? 2 : ratio > poolThresholds[0] ? 1 : 0
+    }
+
+    private func combinedHelp(_ combined: CombinedQuota) -> String {
+        let fr = Locale(identifier: "fr_FR")
+        let pool = combined.pool
+        func pct(_ x: Double) -> String { (x * 100).formatted(.number.precision(.fractionLength(0)).locale(fr)) + " %" }
+        var text = "Σ : barre combinée des \(pool.accounts) comptes (sélectionner un compte pour son rythme seul)."
+        text += "\nRythme cumulé : " + pct(pool.perDay) + " d'un quota par jour ; au plus "
+            + pct(pool.ratio) + " de la capacité disponible consommés avant un reset."
+        if let date = pool.exhaustion {
+            text += "\nÉpuisement de tous les comptes prévu " + formatExactResetDateTime(date) + "."
+        } else {
+            text += "\nPas d'épuisement prévu sur la fenêtre à venir."
+        }
+        let names = ["jaune", "orange", "rouge (blocage prévu)"]
+        let marks = zip(combined.marks, names).map { $0 < 0.999 ? "\($1) à " + pct($0) : "\($1) hors d'atteinte" }
+        text += "\nRepères : la réserve commune passe en " + marks.joined(separator: ", ") + " de ce compte."
+        return text
     }
 
     private func colorForUtilization(_ util: Double, expected: Double? = nil) -> Color {
@@ -2039,31 +2538,40 @@ private struct ActivityHeatmap: View {
     var byCost: Bool = false
     var cellSize: CGFloat = 3
     var cellGap: CGFloat = 1
+    /// Au plus un an (53 semaines) dans l'aile ; l'historique complet est dans le panneau.
+    static let maxWeeks = 53
+    /// En dessous, l'aile déborde plutôt que de réduire la heatmap à rien.
+    static let minWeeks = 8
 
     var body: some View {
-        let grid = buildGrid()
+        let grid = Array(buildGrid().suffix(Self.maxWeeks))
         let maxValue = entries.map(metric).max() ?? 1
         let p75 = percentile75()
         let step = cellSize + cellGap
+        let fullWidth = CGFloat(max(1, grid.count)) * step - cellGap
+        let minWidth = CGFloat(min(max(1, grid.count), Self.minWeeks)) * step - cellGap
 
+        // Largeur souple : la place laissée par les autres éléments de l'aile.
+        // Les semaines les plus anciennes tombent quand elle manque ; les plus
+        // récentes restent collées au bord droit.
         Canvas { context, size in
-            for col in 0..<grid.count {
+            let fit = min(grid.count, Int((size.width + cellGap) / step))
+            guard fit > 0 else { return }
+            let x0 = size.width - (CGFloat(fit) * step - cellGap)
+            for (i, col) in grid.suffix(fit).enumerated() {
                 for row in 0..<7 {
-                    let x = CGFloat(col) * step
+                    let x = x0 + CGFloat(i) * step
                     let y = CGFloat(row) * step
                     let rect = CGRect(x: x, y: y, width: cellSize, height: cellSize)
-                    let value = grid[col][row]
                     context.fill(
                         RoundedRectangle(cornerRadius: cellSize > 4 ? 1 : 0.5).path(in: rect),
-                        with: .color(colorForValue(value, max: maxValue, p75: p75))
+                        with: .color(colorForValue(col[row], max: maxValue, p75: p75))
                     )
                 }
             }
         }
-        .frame(
-            width: CGFloat(max(1, grid.count)) * step - cellGap,
-            height: 7 * step - cellGap
-        )
+        .frame(minWidth: minWidth, idealWidth: fullWidth, maxWidth: fullWidth)
+        .frame(height: 7 * step - cellGap)
     }
 
     /// Build a calendar grid: columns = weeks, rows = day of week (Mon=0 .. Sun=6)
@@ -2167,6 +2675,13 @@ private struct DiagonalHatching: View {
 
 // MARK: - Detail Activity Heatmap (with tooltips)
 
+/// Jour survolé dans la heatmap détaillée (légende affichée hors de la zone défilante).
+struct HeatmapHover: Equatable {
+    let date: String
+    let stats: String
+    let isRecord: Bool
+}
+
 private struct DetailActivityHeatmap: View {
     let entries: [HeatmapEntry]
     let recordDate: Date?
@@ -2174,9 +2689,11 @@ private struct DetailActivityHeatmap: View {
     var byCost: Bool = false
     var cellSize: CGFloat = 6
     var cellGap: CGFloat = 1
+    @Binding var hover: HeatmapHover?
 
-    @State private var hoveredInfo: String = ""
-    @State private var isRecord: Bool = false
+    /// Rangée des repères de mois, au-dessus de la grille.
+    static let monthRowHeight: CGFloat = 10
+    static let monthRowSpacing: CGFloat = 2
 
     struct Cell {
         let date: Date
@@ -2189,7 +2706,14 @@ private struct DetailActivityHeatmap: View {
 
     private static let tooltipDateFormatter: DateFormatter = {
         let f = DateFormatter()
-        f.dateFormat = "E dd/MM"
+        f.dateFormat = "E dd/MM/yy"
+        f.locale = Locale(identifier: "fr_FR")
+        return f
+    }()
+
+    private static let monthFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MMM"
         f.locale = Locale(identifier: "fr_FR")
         return f
     }()
@@ -2198,7 +2722,8 @@ private struct DetailActivityHeatmap: View {
         let grid = buildGrid()
         let maxValue = entries.map(metric).max() ?? 1
         let p75 = percentile75()
-        VStack(spacing: 5) {
+        VStack(alignment: .leading, spacing: Self.monthRowSpacing) {
+            monthRow(grid)
             HStack(alignment: .top, spacing: 0) {
                 ForEach(0..<grid.count, id: \.self) { col in
                     VStack(spacing: 0) {
@@ -2217,52 +2742,61 @@ private struct DetailActivityHeatmap: View {
                                 .padding(cellGap / 2)
                                 .contentShape(Rectangle())
                                 .onHover { hovering in
+                                    let info = hoverInfo(for: cell)
                                     if hovering && cell.inRange {
-                                        hoveredInfo = cellText(for: cell)
-                                        isRecord = cell.isRecord
-                                    } else if !hovering && hoveredInfo == cellText(for: cell) {
-                                        hoveredInfo = ""
-                                        isRecord = false
+                                        hover = info
+                                    } else if !hovering && hover == info {
+                                        hover = nil
                                     }
                                 }
                         }
                     }
                 }
             }
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    Text("🏆")
-                        .font(.system(size: 10))
-                        .opacity(isRecord ? 1 : 0)
-                    Text(hoveredDate)
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundColor(isRecord ? TerminalColors.amber : .white.opacity(0.7))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-                .opacity(hoveredInfo.isEmpty ? 0 : 1)
-                Text(hoveredStats)
-                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                    .foregroundColor(isRecord ? TerminalColors.amber.opacity(0.7) : .white.opacity(0.5))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .opacity(hoveredInfo.isEmpty ? 0 : 1)
-            }
-            .frame(height: 28)
-            .frame(minWidth: 180)
-            .animation(.easeOut(duration: 0.15), value: hoveredInfo.isEmpty)
         }
     }
 
-    private var hoveredDate: String {
-        guard !hoveredInfo.isEmpty else { return " " }
-        return String(hoveredInfo.split(separator: "\n").first ?? " ")
+    /// Nom du mois au-dessus de la première semaine qui l'entame (avec l'année
+    /// en janvier et au tout début) ; un libellé trop proche du précédent saute.
+    private func monthRow(_ grid: [[Cell]]) -> some View {
+        let calendar = Calendar.current
+        let step = cellSize + cellGap
+        var labels: [(col: Int, text: String)] = []
+        var lastMonth = -1
+        for (col, column) in grid.enumerated() {
+            guard let day = column.first(where: { $0.inRange })?.date ?? column.first?.date else { continue }
+            let month = calendar.component(.month, from: day)
+            guard month != lastMonth else { continue }
+            lastMonth = month
+            // Libellé précédent qui déborderait sur celui-ci (mois entamé en fin de
+            // colonne, au tout début) : on le retire.
+            if let prev = labels.last, CGFloat(prev.col) * step + Self.labelWidth(prev.text) + 3 > CGFloat(col) * step {
+                labels.removeLast()
+            }
+            var text = Self.monthFormatter.string(from: day)
+            if month == 1 || labels.isEmpty {
+                text += " " + String(calendar.component(.year, from: day) % 100)
+            }
+            labels.append((col, text))
+        }
+        return ZStack(alignment: .topLeading) {
+            Color.clear.frame(width: CGFloat(grid.count) * step, height: Self.monthRowHeight)
+            ForEach(labels, id: \.col) { label in
+                Text(label.text)
+                    .font(.system(size: 8, weight: .medium, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.4))
+                    .fixedSize()
+                    .offset(x: CGFloat(label.col) * step + cellGap / 2)
+            }
+        }
     }
 
-    private var hoveredStats: String {
-        guard !hoveredInfo.isEmpty else { return " " }
-        return String(hoveredInfo.split(separator: "\n").last ?? " ")
+    /// Largeur approchée d'un libellé en police monospace de 8 pt.
+    private static func labelWidth(_ text: String) -> CGFloat { CGFloat(text.count) * 4.9 }
+
+    private func hoverInfo(for cell: Cell) -> HeatmapHover {
+        let parts = cellText(for: cell).split(separator: "\n").map(String.init)
+        return HeatmapHover(date: parts.first ?? "", stats: parts.last ?? "", isRecord: cell.isRecord)
     }
 
     private func cellText(for cell: Cell) -> String {

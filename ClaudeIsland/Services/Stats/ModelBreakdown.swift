@@ -10,7 +10,7 @@
 
 import Foundation
 
-enum ModelFamily: String, CaseIterable, Sendable {
+nonisolated enum ModelFamily: String, CaseIterable, Sendable {
     case fable, opus, sonnet, haiku, other
 
     var label: String {
@@ -24,7 +24,7 @@ enum ModelFamily: String, CaseIterable, Sendable {
     }
 }
 
-struct ModelInfo: Hashable, Sendable {
+nonisolated struct ModelInfo: Hashable, Sendable {
     let id: String
     let family: ModelFamily
     /// « Opus 4.6 », « Haiku 4.5 »… ; id brut si non reconnu.

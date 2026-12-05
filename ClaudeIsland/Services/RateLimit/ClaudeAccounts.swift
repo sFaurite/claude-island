@@ -10,7 +10,7 @@
 import CryptoKit
 import Foundation
 
-struct ClaudeAccount: Identifiable, Hashable, Sendable {
+nonisolated struct ClaudeAccount: Identifiable, Hashable, Sendable {
     let id: String
     let label: String
     /// Initiale affichée devant les pastilles quand il y a plusieurs comptes.

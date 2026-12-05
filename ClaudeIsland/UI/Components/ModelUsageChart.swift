@@ -17,7 +17,7 @@ enum ModelUsageStyle {
         graph ? 14 * (fontSize + 5) : 9 * (fontSize + 5)
     }
 
-    private static let familyColors: [ModelFamily: Color] = [
+    static let familyColors: [ModelFamily: Color] = [
         .fable:  Color(red: 0x9B / 255, green: 0x6B / 255, blue: 0xDF / 255),
         .opus:   Color(red: 0x39 / 255, green: 0x87 / 255, blue: 0xE5 / 255),
         .sonnet: Color(red: 0x19 / 255, green: 0x9E / 255, blue: 0x70 / 255),

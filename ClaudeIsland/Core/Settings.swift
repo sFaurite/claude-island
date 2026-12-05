@@ -130,13 +130,14 @@ enum WingSide: String, Codable {
 }
 
 struct WingElement: Codable, Identifiable, Equatable {
-    let id: String        // "fable", "5h", "7j", "heatmap", "tokensAllTime", "tokensToday", "lastDay", "record"
+    let id: String        // "pulse", "fable", "5h", "7j", "heatmap", "tokensAllTime", "tokensToday", "lastDay", "record"
     var side: WingSide    // .left or .right
     var visible: Bool     // toggle on/off
 
     /// Display label for the element chip
     var label: String {
         switch id {
+        case "pulse":         return "Pulse"
         case "fable":         return "Fable"
         case "5h":            return "5h"
         case "7j":            return "7j"
@@ -150,6 +151,7 @@ struct WingElement: Codable, Identifiable, Equatable {
     }
 
     static let defaultElements: [WingElement] = [
+        WingElement(id: "pulse",         side: .left,  visible: true),
         WingElement(id: "fable",         side: .left,  visible: true),
         WingElement(id: "5h",            side: .left,  visible: true),
         WingElement(id: "7j",            side: .left,  visible: true),
@@ -445,6 +447,15 @@ enum AppSettings {
                         defaults.set(data, forKey: Keys.wingsElements)
                     }
                 }
+                // Migrate: inject "pulse" (débit tokens/s en direct) en tête de l'aile gauche,
+                // donc à gauche des quotas
+                if !elements.contains(where: { $0.id == "pulse" }) {
+                    let pulse = WingElement(id: "pulse", side: .left, visible: true)
+                    elements.insert(pulse, at: elements.firstIndex(where: { $0.side == .left }) ?? 0)
+                    if let data = try? JSONEncoder().encode(elements) {
+                        defaults.set(data, forKey: Keys.wingsElements)
+                    }
+                }
                 return elements
             }
             // Migration: build from legacy booleans
@@ -466,6 +477,7 @@ enum AppSettings {
 
         let tokensVisible = legacyBool(Keys.wingsShowTokens)
         let elements: [WingElement] = [
+            WingElement(id: "pulse",         side: .left,  visible: true),
             WingElement(id: "fable",         side: .left,  visible: true),
             WingElement(id: "5h",            side: .left,  visible: legacyBool(Keys.wingsShow5h)),
             WingElement(id: "7j",            side: .left,  visible: legacyBool(Keys.wingsShow7j)),
