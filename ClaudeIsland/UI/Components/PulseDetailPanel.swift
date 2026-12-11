@@ -467,21 +467,36 @@ private struct HistoryChart: View {
                 ctx.fill(Path(rect), with: .color(color))
             }
 
-            // Repères : record, pic du jour
-            func mark(_ value: Double, _ text: String, _ color: Color, labelBelow: Bool) {
-                guard value > Self.floor else { return }
-                let yy = y(value)
+            // Repères : record, pic du jour. Libellé du record sous sa ligne, celui du
+            // pic au-dessus de la sienne, tous deux à droite ; si les deux lignes sont
+            // trop proches pour loger les deux libellés entre elles, celui du pic passe
+            // à gauche (sinon ils se recouvrent).
+            func line(_ value: Double, _ color: Color) {
                 var path = Path()
-                path.move(to: CGPoint(x: plot.minX, y: yy))
-                path.addLine(to: CGPoint(x: plot.maxX, y: yy))
+                path.move(to: CGPoint(x: plot.minX, y: y(value)))
+                path.addLine(to: CGPoint(x: plot.maxX, y: y(value)))
                 ctx.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                ctx.draw(Text(text).font(label).foregroundColor(color),
-                         at: CGPoint(x: plot.maxX - 2, y: labelBelow ? yy + 2 : yy - 2),
-                         anchor: labelBelow ? .topTrailing : .bottomTrailing)
             }
-            mark(record, "record " + PulseWingView.format(record), TerminalColors.red.opacity(0.85), labelBelow: true)
-            if dayPeak > 0, dayPeak < record * 0.97 {
-                mark(dayPeak, "pic du jour " + PulseWingView.format(dayPeak), TerminalColors.amber.opacity(0.9), labelBelow: false)
+            let recordColor = TerminalColors.red.opacity(0.85)
+            let peakColor = TerminalColors.amber.opacity(0.9)
+            var recordRect: CGRect?
+            if record > Self.floor {
+                line(record, recordColor)
+                let text = ctx.resolve(Text("record " + PulseWingView.format(record)).font(label).foregroundColor(recordColor))
+                let sz = text.measure(in: size)
+                let rect = CGRect(x: plot.maxX - 2 - sz.width, y: y(record) + 2, width: sz.width, height: sz.height)
+                ctx.draw(text, in: rect)
+                recordRect = rect
+            }
+            if dayPeak > Self.floor, dayPeak < record * 0.97 {
+                line(dayPeak, peakColor)
+                let text = ctx.resolve(Text("pic du jour " + PulseWingView.format(dayPeak)).font(label).foregroundColor(peakColor))
+                let sz = text.measure(in: size)
+                var rect = CGRect(x: plot.maxX - 2 - sz.width, y: y(dayPeak) - 2 - sz.height, width: sz.width, height: sz.height)
+                if let r = recordRect, r.insetBy(dx: 0, dy: -1).intersects(rect) {
+                    rect.origin.x = plot.minX + 2
+                }
+                ctx.draw(text, in: rect)
             }
         }
     }
