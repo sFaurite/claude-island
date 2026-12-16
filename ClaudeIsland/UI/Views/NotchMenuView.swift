@@ -45,6 +45,7 @@ struct NotchMenuView: View {
     @State private var autoOpenNotch: Bool = AppSettings.autoOpenNotch
     @State private var expandNotchForActivity: Bool = AppSettings.expandNotchForActivity
     @State private var showWings: Bool = AppSettings.showWingsInFullscreen
+    @State private var wingsDisplayMode: WingsDisplayMode = AppSettings.wingsDisplayMode
     @State private var wingsFontSize: CGFloat = AppSettings.wingsFontSize
     @State private var wingsLayout: WingsLayout = AppSettings.wingsLayout
     @State private var wingsElements: [WingElement] = AppSettings.wingsElements
@@ -167,6 +168,11 @@ struct NotchMenuView: View {
                     viewModel.showWingsSettings = showWings
                 }
                 if showWings {
+                    WingsDisplayModeRow(selected: $wingsDisplayMode, isOnPrimaryScreen: viewModel.isOnPrimaryScreen) { newValue in
+                        // Passer en manuel affiche la barre : retour visuel immédiat
+                        if newValue == .manual { AppSettings.wingsManuallyShown = true }
+                        AppSettings.wingsDisplayMode = newValue
+                    }
                     WingsLayoutRow(selected: $wingsLayout) { newValue in
                         AppSettings.wingsLayout = newValue
                     }
@@ -204,7 +210,7 @@ struct NotchMenuView: View {
         )
         ShortcutRecorderRow(
             icon: "eye.slash.fill",
-            label: "Hide All",
+            label: showWings && wingsDisplayMode == .manual ? "Show / Hide Wings" : "Hide All",
             hotkeyID: 3,
             getEnabled: { AppSettings.isHideAllShortcutEnabled },
             setEnabled: { AppSettings.isHideAllShortcutEnabled = $0 },
@@ -245,8 +251,11 @@ struct NotchMenuView: View {
                 hooksInstalled = true
             }
         }
-        DetectionIntervalRow(value: $detectionInterval) { newValue in
-            AppSettings.fullscreenDetectionInterval = newValue
+        // Sans objet hors du mode auto : la détection est arrêtée
+        if !showWings || wingsDisplayMode == .auto {
+            DetectionIntervalRow(value: $detectionInterval) { newValue in
+                AppSettings.fullscreenDetectionInterval = newValue
+            }
         }
         AccessibilityRow(isEnabled: AXIsProcessTrusted())
         VersionRow()
@@ -258,6 +267,7 @@ struct NotchMenuView: View {
         screenSelector.refreshScreens()
         showWings = AppSettings.showWingsInFullscreen
         viewModel.showWingsSettings = showWings
+        wingsDisplayMode = AppSettings.wingsDisplayMode
         wingsElements = AppSettings.wingsElements
         autoOpenNotch = AppSettings.autoOpenNotch
         expandNotchForActivity = AppSettings.expandNotchForActivity
@@ -488,8 +498,9 @@ private struct WingsLayoutRow: View {
 
             HStack(spacing: 2) {
                 ForEach(WingsLayout.allCases, id: \.self) { layout in
-                    WingsLayoutButton(
-                        layout: layout,
+                    WingsSegmentButton(
+                        icon: layout.icon,
+                        label: layout.label,
                         isSelected: selected == layout
                     ) {
                         selected = layout
@@ -503,8 +514,9 @@ private struct WingsLayoutRow: View {
     }
 }
 
-private struct WingsLayoutButton: View {
-    let layout: WingsLayout
+private struct WingsSegmentButton: View {
+    let icon: String
+    let label: String
     let isSelected: Bool
     let action: () -> Void
 
@@ -513,9 +525,9 @@ private struct WingsLayoutButton: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 4) {
-                Image(systemName: layout.icon)
+                Image(systemName: icon)
                     .font(.system(size: 10))
-                Text(layout.label)
+                Text(label)
                     .font(.system(size: 10, weight: .medium))
             }
             .foregroundColor(isSelected ? TerminalColors.green : .white.opacity(isHovered ? 0.7 : 0.4))
@@ -528,6 +540,66 @@ private struct WingsLayoutButton: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
+    }
+}
+
+// MARK: - Wings Display Mode Row
+
+/// Auto (plein écran détecté), semi-auto (écran secondaire) ou manuel (raccourci)
+private struct WingsDisplayModeRow: View {
+    @Binding var selected: WingsDisplayMode
+    let isOnPrimaryScreen: Bool
+    let onChange: (WingsDisplayMode) -> Void
+
+    private var hint: String {
+        switch selected {
+        case .auto:
+            return "Shown when fullscreen is detected"
+        case .semiAuto:
+            return isOnPrimaryScreen
+                ? "Hidden now: this is the main display"
+                : "Always shown while this isn't the main display"
+        case .manual:
+            return AppSettings.isHideAllShortcutEnabled
+                ? "Show / hide with \(AppSettings.hideAllShortcut.displayString)"
+                : "Shortcut is off — enable it in Shortcuts"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 10) {
+                Image(systemName: "eye")
+                    .font(.system(size: 12))
+                    .foregroundColor(.white.opacity(0.7))
+                    .frame(width: 16)
+
+                Text("Display")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(.white.opacity(0.7))
+
+                Spacer()
+
+                HStack(spacing: 2) {
+                    ForEach(WingsDisplayMode.allCases, id: \.self) { mode in
+                        WingsSegmentButton(
+                            icon: mode.icon,
+                            label: mode.label,
+                            isSelected: selected == mode
+                        ) {
+                            selected = mode
+                            onChange(mode)
+                        }
+                    }
+                }
+            }
+            Text(hint)
+                .font(.system(size: 10))
+                .foregroundColor(.white.opacity(0.4))
+                .padding(.leading, 26)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
     }
 }
 

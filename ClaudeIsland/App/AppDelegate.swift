@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 class AppDelegate: NSObject, NSApplicationDelegate {
@@ -6,6 +7,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var screenObserver: ScreenObserver?
     private var rateLimitRefreshTimer: Timer?
     private var rateLimitActivity: NSObjectProtocol?
+    private var hideAllCancellable: AnyCancellable?
 
     static var shared: AppDelegate?
 
@@ -49,6 +51,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if AppSettings.isHideAllShortcutEnabled {
             GlobalHotkeyManager.shared.register(shortcut: AppSettings.hideAllShortcut, id: 3)
         }
+
+        // Mode manuel : « Hide All » affiche / masque les ailes. Abonnement unique
+        // ici, et non dans NotchViewModel (recréé à chaque changement d'écran) :
+        // deux abonnés basculeraient deux fois le même état persisté.
+        hideAllCancellable = GlobalHotkeyManager.shared.hideAllHotkeyTriggered
+            .receive(on: DispatchQueue.main)
+            .sink {
+                guard AppSettings.isWingsManualModeActive else { return }
+                AppSettings.wingsManuallyShown.toggle()
+            }
 
         startRateLimitBackgroundRefresh()
     }

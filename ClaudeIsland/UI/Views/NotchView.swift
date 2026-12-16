@@ -40,9 +40,25 @@ struct NotchView: View {
     @State private var isHovering: Bool = false
     @State private var isBouncing: Bool = false
     @AppStorage("showWingsInFullscreen") private var showWingsInFullscreen: Bool = true
+    @AppStorage("wingsDisplayMode") private var wingsDisplayMode: WingsDisplayMode = .auto
+    @AppStorage("wingsManuallyShown") private var wingsManuallyShown: Bool = true
     @AppStorage("expandNotchForActivity") private var expandNotchForActivity: Bool = false
 
     @Namespace private var activityNamespace
+
+    /// Mode effectif : ailes désactivées = comportement d'origine (auto)
+    private var effectiveWingsMode: WingsDisplayMode {
+        showWingsInFullscreen ? wingsDisplayMode : .auto
+    }
+
+    /// Les ailes sont demandées, selon le mode d'affichage
+    private var wingsRequested: Bool {
+        switch effectiveWingsMode {
+        case .auto:     return menuBarDetector.isMenuBarHidden
+        case .semiAuto: return !viewModel.isOnPrimaryScreen
+        case .manual:   return wingsManuallyShown
+        }
+    }
 
     /// Whether any Claude session is currently processing or compacting
     private var isAnyProcessing: Bool {
@@ -160,8 +176,8 @@ struct NotchView: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            // Wings — behind the notch, visible when menu bar is hidden (fullscreen)
-            if menuBarDetector.isMenuBarHidden && showWingsInFullscreen {
+            // Wings — behind the notch, visible in fullscreen, on a secondary screen or on shortcut
+            if wingsRequested && showWingsInFullscreen {
                 NotchWingsView(
                     rateLimits: wingsController.rateLimits,
                     otherLimits: wingsController.otherLimits,
@@ -241,8 +257,9 @@ struct NotchView: View {
             if !viewModel.hasPhysicalNotch {
                 isVisible = true
             }
-            // Sync wings visibility
-            viewModel.wingsVisible = menuBarDetector.isMenuBarHidden && showWingsInFullscreen
+            menuBarDetector.setEnabled(effectiveWingsMode == .auto)
+            // Sync wings visibility (déjà demandées au lancement hors du mode auto)
+            applyWingsRequested(wingsRequested)
         }
         .onChange(of: viewModel.status) { oldStatus, newStatus in
             handleStatusChange(from: oldStatus, to: newStatus)
@@ -252,7 +269,7 @@ struct NotchView: View {
             }
         }
         .onChange(of: showWingsInFullscreen) { _, newValue in
-            viewModel.wingsVisible = menuBarDetector.isMenuBarHidden && newValue
+            viewModel.wingsVisible = wingsRequested && newValue
             if !newValue { viewModel.expandedWingSection = nil }
         }
         .onChange(of: sessionMonitor.pendingInstances) { _, sessions in
@@ -262,18 +279,25 @@ struct NotchView: View {
             handleProcessingChange()
             handleWaitingForInputChange(instances)
         }
-        .onChange(of: menuBarDetector.isMenuBarHidden) { _, isHidden in
-            if isHidden {
-                wingsController.startAutoRefresh()
-                isVisible = true
-            } else {
-                wingsController.stopAutoRefresh()
-                viewModel.expandedWingSection = nil
-                // Let handleProcessingChange decide visibility
-                handleProcessingChange()
-            }
-            viewModel.wingsVisible = isHidden && showWingsInFullscreen
+        .onChange(of: effectiveWingsMode) { _, mode in
+            menuBarDetector.setEnabled(mode == .auto)
         }
+        .onChange(of: wingsRequested) { _, requested in
+            applyWingsRequested(requested)
+        }
+    }
+
+    private func applyWingsRequested(_ requested: Bool) {
+        if requested {
+            wingsController.startAutoRefresh()
+            isVisible = true
+        } else {
+            wingsController.stopAutoRefresh()
+            viewModel.expandedWingSection = nil
+            // Let handleProcessingChange decide visibility
+            handleProcessingChange()
+        }
+        viewModel.wingsVisible = requested && showWingsInFullscreen
     }
 
     // MARK: - Notch Layout
@@ -497,7 +521,7 @@ struct NotchView: View {
             // Don't hide on non-notched devices - users need a visible target
             if viewModel.status == .closed && viewModel.hasPhysicalNotch {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    if !isAnyProcessing && !hasPendingPermission && !hasWaitingForInput && !menuBarDetector.isMenuBarHidden && viewModel.status == .closed {
+                    if !isAnyProcessing && !hasPendingPermission && !hasWaitingForInput && !wingsRequested && viewModel.status == .closed {
                         isVisible = false
                     }
                 }
@@ -517,7 +541,7 @@ struct NotchView: View {
             // Don't hide on non-notched devices - users need a visible target
             guard viewModel.hasPhysicalNotch else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                if viewModel.status == .closed && !isAnyProcessing && !hasPendingPermission && !hasWaitingForInput && !menuBarDetector.isMenuBarHidden && !activityCoordinator.expandingActivity.show {
+                if viewModel.status == .closed && !isAnyProcessing && !hasPendingPermission && !hasWaitingForInput && !wingsRequested && !activityCoordinator.expandingActivity.show {
                     isVisible = false
                 }
             }

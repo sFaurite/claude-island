@@ -187,6 +187,33 @@ enum WingsLayout: String, CaseIterable {
     var showRight: Bool { self == .both || self == .right }
 }
 
+/// Ce qui décide de l'affichage des ailes
+enum WingsDisplayMode: String, CaseIterable {
+    /// Affichées quand un plein écran est détecté (MenuBarDetector)
+    case auto
+    /// Toujours affichées quand leur écran n'est pas l'écran principal : la
+    /// barre de menus est ailleurs, il n'y a rien à recouvrir. Aucune détection.
+    case semiAuto
+    /// Affichées / masquées au raccourci « Hide All », sans aucune détection
+    case manual
+
+    var label: String {
+        switch self {
+        case .auto:     return "Auto"
+        case .semiAuto: return "Semi-auto"
+        case .manual:   return "Manual"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .auto:     return "wand.and.stars"
+        case .semiAuto: return "display.2"
+        case .manual:   return "keyboard"
+        }
+    }
+}
+
 enum AppSettings {
     private static let defaults = UserDefaults.standard
 
@@ -206,6 +233,8 @@ enum AppSettings {
         static let expandNotchForActivity = "expandNotchForActivity"
         static let maxNotificationVolume = "maxNotificationVolume"
         static let showWingsInFullscreen = "showWingsInFullscreen"
+        static let wingsDisplayMode = "wingsDisplayMode"
+        static let wingsManuallyShown = "wingsManuallyShown"
         static let wingsFontSize = "wingsFontSize"
         static let wingsLayout = "wingsLayout"
         static let wingsElements = "wingsElements"
@@ -390,6 +419,28 @@ enum AppSettings {
         set {
             defaults.set(newValue, forKey: Keys.showWingsInFullscreen)
         }
+    }
+
+    /// Affichage des ailes : plein écran détecté, écran secondaire ou raccourci
+    static var wingsDisplayMode: WingsDisplayMode {
+        get { defaults.string(forKey: Keys.wingsDisplayMode).flatMap(WingsDisplayMode.init) ?? .auto }
+        set { defaults.set(newValue.rawValue, forKey: Keys.wingsDisplayMode) }
+    }
+
+    /// État voulu des ailes en mode manuel. Persisté : la fenêtre (et son view
+    /// model) est recréée à chaque changement d'écran, réveil compris.
+    static var wingsManuallyShown: Bool {
+        get {
+            if defaults.object(forKey: Keys.wingsManuallyShown) == nil { return true }
+            return defaults.bool(forKey: Keys.wingsManuallyShown)
+        }
+        set { defaults.set(newValue, forKey: Keys.wingsManuallyShown) }
+    }
+
+    /// Le mode manuel n'a d'effet que si les ailes sont activées ; sinon
+    /// « Hide All » garde son rôle d'origine (masquer toute la fenêtre).
+    static var isWingsManualModeActive: Bool {
+        showWingsInFullscreen && wingsDisplayMode == .manual
     }
 
     /// Font size for the notch wings content (8.0–14.0)

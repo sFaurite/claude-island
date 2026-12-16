@@ -32,7 +32,12 @@ Click a wing to reveal a detail panel with:
 
 ### Fullscreen Detection
 
-Wings automatically hide when a terminal is in fullscreen:
+Three display modes (Settings > Appearance > Display):
+- **Auto** — wings appear when fullscreen is detected, as described below
+- **Semi-auto** — wings are always shown while their display is not the main one (the menu bar is elsewhere, so nothing gets covered), and hidden otherwise; detection is fully stopped
+- **Manual** — wings are shown or hidden with the "Hide All" shortcut (`Ctrl+Option+Shift+Esc` by default), in fullscreen or not; detection is fully stopped
+
+In Auto mode, wings appear when a terminal is in fullscreen:
 - Native macOS fullscreen (Space type detection via private CGS API)
 - **Non-native fullscreen** (e.g. Ghostty `Cmd+Enter`) — detected via `CGWindowListCopyWindowInfo` screen coverage analysis
 - Works correctly on the built-in display even when a secondary monitor is active

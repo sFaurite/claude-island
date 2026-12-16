@@ -74,6 +74,11 @@ class NotchViewModel: ObservableObject {
     var screenRect: CGRect { geometry.screenRect }
     var windowHeight: CGFloat { geometry.windowHeight }
 
+    /// L'écran de l'encoche est-il l'écran principal (celui de la barre de menus) ?
+    /// L'écran principal a toujours son origine en (0, 0). Valeur fixe : le view
+    /// model est recréé à chaque changement de configuration d'écran.
+    var isOnPrimaryScreen: Bool { screenRect.origin == .zero }
+
     /// Dynamic opened size based on content type
     var openedSize: CGSize {
         switch contentType {
@@ -181,6 +186,12 @@ class NotchViewModel: ObservableObject {
     }
 
     private func toggleWindowHidden() {
+        // Mode manuel : le raccourci ne pilote que les ailes (voir AppDelegate) ;
+        // l'encoche reste cliquable pour garder l'accès aux réglages.
+        if AppSettings.isWingsManualModeActive {
+            if isWindowHidden { isWindowHidden = false }
+            return
+        }
         isWindowHidden.toggle()
     }
 

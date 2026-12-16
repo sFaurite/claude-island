@@ -31,6 +31,9 @@ final class MenuBarDetector: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private var safetyTimer: Timer?
     private var activity: NSObjectProtocol?
+    /// Faux tant que `setEnabled(true)` n'a pas été appelé, et hors du mode auto :
+    /// ni timer, ni lecture de la liste des fenêtres.
+    private var isEnabled = false
 
     // MARK: Ralentissement en inactivité
     //
@@ -45,14 +48,6 @@ final class MenuBarDetector: ObservableObject {
     private var lastCheck = Date.distantPast
 
     init() {
-        // Prevent App Nap from suspending our fullscreen detection timer.
-        // Without this, the 2s safety timer gets coalesced/delayed indefinitely
-        // for LSUIElement apps that are never the frontmost process.
-        activity = Foundation.ProcessInfo.processInfo.beginActivity(
-            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
-            reason: "Fullscreen detection for notch wings"
-        )
-
         let nc = NSWorkspace.shared.notificationCenter
 
         nc.publisher(for: NSWorkspace.activeSpaceDidChangeNotification)
@@ -65,24 +60,45 @@ final class MenuBarDetector: ObservableObject {
             .sink { [weak self] _ in self?.scheduleCheck() }
             .store(in: &cancellables)
 
-        // Safety timer to catch missed transitions.
-        // C'est la SEULE voie de détection du plein écran non natif de Ghostty
-        // (macos-non-native-fullscreen) : ni activeSpaceDidChange ni
-        // didActivateApplication ne se déclenchent. La période est réglable dans
-        // Préférences > System (0,2–10 s, défaut 0,5 s) ; chaque vérification coûte
-        // ~1,5 ms (mesure du 17/09/2026), soit ~0,3 % CPU à 0,5 s.
-        startSafetyTimer()
-
         NotificationCenter.default.publisher(for: AppSettings.fullscreenDetectionIntervalDidChange)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.startSafetyTimer() }
             .store(in: &cancellables)
-
-        // Initial check
-        scheduleCheck()
     }
 
+    /// Démarre ou arrête complètement la détection (arrêtée hors du mode auto).
+    func setEnabled(_ enabled: Bool) {
+        guard enabled != isEnabled else { return }
+        isEnabled = enabled
+        logger.info("Détection du plein écran \(enabled ? "active" : "arrêtée", privacy: .public)")
+
+        if enabled {
+            // Prevent App Nap from suspending our fullscreen detection timer.
+            // Without this, the 2s safety timer gets coalesced/delayed indefinitely
+            // for LSUIElement apps that are never the frontmost process.
+            activity = Foundation.ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                reason: "Fullscreen detection for notch wings"
+            )
+            startSafetyTimer()
+            scheduleCheck()
+        } else {
+            safetyTimer?.invalidate()
+            safetyTimer = nil
+            if let activity { Foundation.ProcessInfo.processInfo.endActivity(activity) }
+            activity = nil
+            isMenuBarHidden = false
+        }
+    }
+
+    // Safety timer to catch missed transitions.
+    // C'est la SEULE voie de détection du plein écran non natif de Ghostty
+    // (macos-non-native-fullscreen) : ni activeSpaceDidChange ni
+    // didActivateApplication ne se déclenchent. La période est réglable dans
+    // Préférences > System (0,2–10 s, défaut 0,5 s) ; chaque vérification coûte
+    // ~1,5 ms (mesure du 17/09/2026), soit ~0,3 % CPU à 0,5 s.
     private func startSafetyTimer() {
+        guard isEnabled else { return }
         safetyTimer?.invalidate()
         let interval = AppSettings.fullscreenDetectionInterval
         let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { _ in
@@ -118,6 +134,7 @@ final class MenuBarDetector: ObservableObject {
     }
 
     private func check() {
+        guard isEnabled else { return }
         lastCheck = Date()
         // Use private CGS API to detect fullscreen space
         // Space type: 0 = desktop/user, 4 = fullscreen
