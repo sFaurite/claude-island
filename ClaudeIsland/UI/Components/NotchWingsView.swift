@@ -1356,6 +1356,17 @@ struct NotchWingsView: View {
         return days / 7 + 1
     }
 
+    /// « 320 jours actifs sur 332 » : jours d'activité, sur les jours calendaires du
+    /// premier jour d'activité à aujourd'hui inclus.
+    private static func heatmapDayCount(_ entries: [HeatmapEntry]) -> String {
+        guard let first = entries.map(\.date).min() else { return "" }
+        let calendar = Calendar.current
+        let span = calendar.dateComponents([.day], from: calendar.startOfDay(for: first),
+                                           to: calendar.startOfDay(for: Date())).day ?? 0
+        let active = entries.count
+        return "\(active) \(active > 1 ? "jours actifs" : "jour actif") sur \(max(active, span + 1))"
+    }
+
     /// Largeur qui montre tout l'historique du plus long périmètre (largeur par défaut).
     private var heatmapNaturalWidth: CGFloat {
         let weeks = allScopes.compactMap { statsFor($0).map { Self.heatmapWeeks($0.heatmapEntries) } }.max() ?? 0
@@ -1385,6 +1396,12 @@ struct NotchWingsView: View {
                 Text("Activité")
                     .font(.system(size: fontSize, weight: .bold, design: .monospaced))
                     .foregroundColor(.white.opacity(0.7))
+                Text(Self.heatmapDayCount(st.heatmapEntries))
+                    .font(smallFont)
+                    .foregroundColor(.white.opacity(0.4))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7) // panneau réduit à sa largeur minimale
+                    .help("Jours avec activité, sur le nombre de jours écoulés depuis le premier")
                 Spacer()
                 recordMetricToggle
             }
