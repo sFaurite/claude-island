@@ -3,6 +3,8 @@
 //  ClaudeIsland
 //
 //  Reads daily stats from ~/.claude/stats-cache.json
+//  Les coûts y sont en dollars ; tout ce que ce fichier expose est en euros, chaque
+//  jour converti au taux de son mois (ModelPricing.rate(forDay:)).
 //
 
 import Foundation
@@ -12,7 +14,7 @@ struct HeatmapEntry: Sendable {
     let date: Date
     let messageCount: Int
     let tokenCount: Int
-    let costUSD: Double
+    let costEUR: Double
 }
 
 struct DayHistoryEntry: Sendable {
@@ -21,23 +23,23 @@ struct DayHistoryEntry: Sendable {
     let sessions: Int
     let toolCalls: Int
     let tokens: Int
-    let costUSD: Double
+    let costEUR: Double
 }
 
 /// Coût moyen par jour ouvré actif sur une période glissante — « conso moyenne »
 /// servant à projeter un coût annuel par ETP.
 struct WorkdayCostAverage: Sendable {
     let label: String         // "Total", "90 j", "30 j"
-    let perWorkdayUSD: Double
+    let perWorkdayEUR: Double
     let workdays: Int         // jours lun–ven avec activité dans la période
     /// Coût moyen par jour calendaire (week-ends, congés et jours sans activité compris).
-    let perCalendarDayUSD: Double
+    let perCalendarDayEUR: Double
 
     /// Jours travaillés par an retenus pour un ETP.
     static let workdaysPerFTE = 200.0
-    var perFTEYearUSD: Double { perWorkdayUSD * Self.workdaysPerFTE }
+    var perFTEYearEUR: Double { perWorkdayEUR * Self.workdaysPerFTE }
     /// Coût annuel réel au rythme de la période : jours calendaires × 365.
-    var perRealYearUSD: Double { perCalendarDayUSD * 365 }
+    var perRealYearEUR: Double { perCalendarDayEUR * 365 }
 }
 
 /// Un point du graphe de tendance : moyennes €/jour ouvré actif sur les
@@ -45,17 +47,17 @@ struct WorkdayCostAverage: Sendable {
 /// pas couverte par l'historique (une moyenne 90 j sur 40 jours tromperait).
 struct WorkdayCostPoint: Sendable {
     let date: Date
-    let totalUSD: Double?
-    let d90USD: Double?
-    let d30USD: Double?
+    let totalEUR: Double?
+    let d90EUR: Double?
+    let d30EUR: Double?
 }
 
 /// Coût réel d'un mois calendaire (UTC). Le mois en cours porte une projection
 /// de fin de mois au prorata du temps écoulé.
 struct MonthCost: Sendable {
     let month: Date           // 1er du mois, 00:00 UTC
-    let costUSD: Double
-    let projectedUSD: Double? // mois en cours uniquement
+    let costEUR: Double
+    let projectedEUR: Double? // mois en cours uniquement
 }
 
 struct DailyStats: Sendable {
@@ -67,16 +69,16 @@ struct DailyStats: Sendable {
     let totalMessagesAllTime: Int
     let totalTokensAllTime: Int
     let todayLiveTokens: Int  // computed from JSONL files
-    // Coût équivalent API (USD) — cf. ModelPricing
-    let todayCostUSD: Double
-    let totalCostAllTimeUSD: Double
+    // Coût équivalent API, en euros — cf. ModelPricing
+    let todayCostEUR: Double
+    let totalCostAllTimeEUR: Double
     let recordDate: String    // day with most tokens
     let recordTokens: Int
-    let recordCostUSD: Double
+    let recordCostEUR: Double
     // Record en coût API (jour le plus cher) — peut différer du record en tokens
     let costRecordDate: String
     let costRecordTokens: Int
-    let costRecordCostUSD: Double
+    let costRecordCostEUR: Double
     let date: String
     let isToday: Bool
     let heatmapEntries: [HeatmapEntry]
@@ -86,7 +88,7 @@ struct DailyStats: Sendable {
     let lastDaySessions: Int
     let lastDayToolCalls: Int
     let lastDayTokens: Int
-    let lastDayCostUSD: Double
+    let lastDayCostEUR: Double
     let workdayCostAverages: [WorkdayCostAverage]
     let workdayCostTrend: [WorkdayCostPoint]
     let monthlyCosts: [MonthCost]
@@ -97,10 +99,10 @@ struct DailyStats: Sendable {
     let modelDays: [ModelDayUsage]
 
     /// Record selon la métrique choisie (tokens ou coût API).
-    func record(byCost: Bool) -> (date: String, tokens: Int, costUSD: Double) {
+    func record(byCost: Bool) -> (date: String, tokens: Int, costEUR: Double) {
         byCost
-            ? (costRecordDate, costRecordTokens, costRecordCostUSD)
-            : (recordDate, recordTokens, recordCostUSD)
+            ? (costRecordDate, costRecordTokens, costRecordCostEUR)
+            : (recordDate, recordTokens, recordCostEUR)
     }
 }
 
@@ -149,7 +151,8 @@ struct StatsReader: Sendable {
         if let rate = cache.pricing?.usdToEur, rate > 0 { ModelPricing.usdToEur = rate }
 
         let live = TodayTokensCache.shared.today(pricing: cache.pricing ?? .empty)
-        let all = build(cache, liveTokens: live.tokens, liveCostUSD: live.costUSD)
+        let pricing = cache.pricing ?? .empty
+        let all = build(cache, pricing: pricing, liveTokens: live.tokens, liveCostUSD: live.costUSD)
 
         var byAccount: [String: DailyStats] = [:]
         if let slices = cache.byAccount, ClaudeAccount.all.count > 1 {
@@ -165,7 +168,7 @@ struct StatsReader: Sendable {
             }
             for (id, slice) in slices {
                 let part = liveById[id] ?? .init()
-                if let stats = build(slice, liveTokens: part.tokens, liveCostUSD: part.costUSD) {
+                if let stats = build(slice, pricing: pricing, liveTokens: part.tokens, liveCostUSD: part.costUSD) {
                     byAccount[id] = stats
                 }
             }
@@ -173,7 +176,7 @@ struct StatsReader: Sendable {
         return StatsSet(all: all, byAccount: byAccount)
     }
 
-    private static func build(_ cache: StatsCache, liveTokens: Int, liveCostUSD: Double) -> DailyStats? {
+    private static func build(_ cache: StatsCache, pricing: ModelPricing, liveTokens: Int, liveCostUSD: Double) -> DailyStats? {
         let today = utcDateFormatter.string(from: Date())
 
         // Try today first, then fall back to most recent day
@@ -202,35 +205,34 @@ struct StatsReader: Sendable {
         let allTimeCacheTokens = cache.modelUsage.values.reduce(0) { sum, usage in
             sum + usage.inputTokens + usage.outputTokens + (usage.cacheCreationInputTokens ?? 0)
         }
-        let allTimeCacheCost = cache.modelUsage.values.reduce(0) { $0 + ($1.costUSD ?? 0) }
+        let liveCost = liveCostUSD * pricing.rate(forDay: today)
 
-        let live = (tokens: liveTokens, costUSD: liveCostUSD)
-
-        // Build token / cost lookup by date
+        // Build token / cost lookup by date (euros, au taux du mois de chaque jour)
         var tokensByDate: [String: Int] = [:]
         var costByDate: [String: Double] = [:]
         for entry in cache.dailyModelTokens {
             tokensByDate[entry.date] = entry.tokensByModel.values.reduce(0, +)
-            costByDate[entry.date] = entry.costUSD ?? 0
+            costByDate[entry.date] = (entry.costUSD ?? 0) * pricing.rate(forDay: entry.date)
         }
         let cachedTodayCost = costByDate[today] ?? 0
+        let allTimeCacheCost = costByDate.values.reduce(0, +)
         // Use live values for today if higher than cache
         if liveTokens > (tokensByDate[today] ?? 0) {
             tokensByDate[today] = liveTokens
         }
-        let todayCost = max(live.costUSD, cachedTodayCost)
+        let todayCost = max(liveCost, cachedTodayCost)
 
         // Heatmap entries from dailyActivity
         let heatmap = cache.dailyActivity.compactMap { entry -> HeatmapEntry? in
             guard let d = dateFormatter.date(from: entry.date) else { return nil }
             let cost = entry.date == today ? todayCost : (costByDate[entry.date] ?? 0)
             return HeatmapEntry(date: d, messageCount: entry.messageCount,
-                                tokenCount: tokensByDate[entry.date] ?? 0, costUSD: cost)
+                                tokenCount: tokensByDate[entry.date] ?? 0, costEUR: cost)
         }
 
         // All-time = cache total + any live tokens beyond what cache already knows for today
         let allTimeTokens = allTimeCacheTokens + max(0, liveTokens - dayTokens)
-        let allTimeCost = allTimeCacheCost + max(0, live.costUSD - cachedTodayCost)
+        let allTimeCost = allTimeCacheCost + max(0, liveCost - cachedTodayCost)
 
         // Record day (most tokens in a single day)
         var recDate = ""
@@ -280,7 +282,7 @@ struct StatsReader: Sendable {
                     sessions: entry.sessionCount,
                     toolCalls: entry.toolCallCount,
                     tokens: tokensByDate[entry.date] ?? 0,
-                    costUSD: costByDate[entry.date] ?? 0
+                    costEUR: costByDate[entry.date] ?? 0
                 )
             }
         let last7Days = Array(recentDays)
@@ -292,13 +294,12 @@ struct StatsReader: Sendable {
             return tokens > 0 ? (usage.costUSD ?? 0) / Double(tokens) : 0
         }
         let modelDays = cache.dailyModelTokens.map { entry in
-            ModelDayUsage(
-                date: entry.date,
-                tokens: entry.tokensByModel,
-                costUSD: entry.costByModel ?? entry.tokensByModel.reduce(into: [:]) { acc, pair in
-                    acc[pair.key] = Double(pair.value) * (avgCostPerToken[pair.key] ?? 0)
-                }
-            )
+            let rate = pricing.rate(forDay: entry.date)
+            let costUSD = entry.costByModel ?? entry.tokensByModel.reduce(into: [:]) { acc, pair in
+                acc[pair.key] = Double(pair.value) * (avgCostPerToken[pair.key] ?? 0)
+            }
+            return ModelDayUsage(date: entry.date, tokens: entry.tokensByModel,
+                                 costEUR: costUSD.mapValues { $0 * rate })
         }
 
         let workdayAverages = Self.workdayCostAverages(costByDate: costByDate, today: today)
@@ -319,14 +320,14 @@ struct StatsReader: Sendable {
             totalMessagesAllTime: cache.totalMessages,
             totalTokensAllTime: allTimeTokens,
             todayLiveTokens: liveTokens,
-            todayCostUSD: todayCost,
-            totalCostAllTimeUSD: allTimeCost,
+            todayCostEUR: todayCost,
+            totalCostAllTimeEUR: allTimeCost,
             recordDate: recDate,
             recordTokens: recTokens,
-            recordCostUSD: recCost,
+            recordCostEUR: recCost,
             costRecordDate: costRecDate,
             costRecordTokens: costRecTokens,
-            costRecordCostUSD: costRecCost,
+            costRecordCostEUR: costRecCost,
             date: date,
             isToday: isToday,
             heatmapEntries: heatmap,
@@ -335,7 +336,7 @@ struct StatsReader: Sendable {
             lastDaySessions: lastDay?.sessionCount ?? 0,
             lastDayToolCalls: lastDay?.toolCallCount ?? 0,
             lastDayTokens: lastDayTokenCount,
-            lastDayCostUSD: lastDay.flatMap { costByDate[$0.date] } ?? 0,
+            lastDayCostEUR: lastDay.flatMap { costByDate[$0.date] } ?? 0,
             workdayCostAverages: workdayAverages,
             workdayCostTrend: workdayTrend,
             monthlyCosts: monthly,
@@ -368,15 +369,15 @@ extension StatsReader {
             let calendarDays = max(calendar.dateComponents([.day], from: start, to: todayDate).day ?? 0, 0)
             var cost = 0.0
             var workdays = 0
-            for (key, usd) in costByDate where key < today {
+            for (key, eur) in costByDate where key < today {
                 guard let date = utcDateFormatter.date(from: key) else { continue }
                 if let from, date < from { continue }
-                cost += usd
-                if usd > 0, !calendar.isDateInWeekend(date) { workdays += 1 }
+                cost += eur
+                if eur > 0, !calendar.isDateInWeekend(date) { workdays += 1 }
             }
-            return WorkdayCostAverage(label: label, perWorkdayUSD: workdays > 0 ? cost / Double(workdays) : 0,
+            return WorkdayCostAverage(label: label, perWorkdayEUR: workdays > 0 ? cost / Double(workdays) : 0,
                                       workdays: workdays,
-                                      perCalendarDayUSD: calendarDays > 0 ? cost / Double(calendarDays) : 0)
+                                      perCalendarDayEUR: calendarDays > 0 ? cost / Double(calendarDays) : 0)
         }
         return [average(label: "Total", days: nil), average(label: "90 j", days: 90), average(label: "30 j", days: 30)]
     }
@@ -387,18 +388,18 @@ extension StatsReader {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "UTC")!
         var byMonth: [Date: Double] = [:]
-        for (key, usd) in costByDate {
+        for (key, eur) in costByDate {
             guard let date = utcDateFormatter.date(from: key),
                   let month = calendar.dateInterval(of: .month, for: date)?.start else { continue }
-            byMonth[month, default: 0] += usd
+            byMonth[month, default: 0] += eur
         }
         guard let current = calendar.dateInterval(of: .month, for: now) else { return [] }
         let elapsed = now.timeIntervalSince(current.start) / current.duration
         return byMonth.keys.sorted().map { month in
-            let usd = byMonth[month] ?? 0
+            let eur = byMonth[month] ?? 0
             let isCurrent = month == current.start
-            return MonthCost(month: month, costUSD: usd,
-                             projectedUSD: isCurrent && elapsed > 0 ? usd / elapsed : nil)
+            return MonthCost(month: month, costEUR: eur,
+                             projectedEUR: isCurrent && elapsed > 0 ? eur / elapsed : nil)
         }
     }
 
@@ -418,10 +419,10 @@ extension StatsReader {
         var cumWorkdays: [Int] = [0]
         var day = firstDate
         while day < todayDate {
-            let usd = costByDate[utcDateFormatter.string(from: day)] ?? 0
-            let isWorkday = usd > 0 && !calendar.isDateInWeekend(day)
+            let eur = costByDate[utcDateFormatter.string(from: day)] ?? 0
+            let isWorkday = eur > 0 && !calendar.isDateInWeekend(day)
             dates.append(day)
-            cumCost.append(cumCost.last! + usd)
+            cumCost.append(cumCost.last! + eur)
             cumWorkdays.append(cumWorkdays.last! + (isWorkday ? 1 : 0))
             guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
             day = next
@@ -438,9 +439,9 @@ extension StatsReader {
         }
         return dates.indices.map { i in
             WorkdayCostPoint(date: dates[i],
-                             totalUSD: average(endingAt: i, window: nil),
-                             d90USD: average(endingAt: i, window: 90),
-                             d30USD: average(endingAt: i, window: 30))
+                             totalEUR: average(endingAt: i, window: nil),
+                             d90EUR: average(endingAt: i, window: 90),
+                             d30EUR: average(endingAt: i, window: 30))
         }
     }
 }

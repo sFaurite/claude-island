@@ -33,10 +33,10 @@ struct MonthlyCostChart: View {
                 Text(shown.map { Self.monthFormatter.string(from: $0.month) } ?? "")
                     .foregroundColor(.white.opacity(0.45))
                     .frame(width: charWidth * 11, alignment: .leading)  // « sept. 2026 »
-                Text(shown.map { Self.formatEur($0.costUSD * ModelPricing.usdToEur) } ?? "—")
+                Text(shown.map { Self.formatEur($0.costEUR) } ?? "—")
                     .font(boldFont).foregroundColor(.white.opacity(0.75))
                     .frame(width: charWidth * 7, alignment: .leading)
-                Text(shown?.projectedUSD.map { "→ ~" + Self.formatEur($0 * ModelPricing.usdToEur) + " projeté" } ?? "")
+                Text(shown?.projectedEUR.map { "→ ~" + Self.formatEur($0) + " projeté" } ?? "")
                     .foregroundColor(.white.opacity(0.45))
                 Spacer(minLength: 0)
             }
@@ -45,13 +45,13 @@ struct MonthlyCostChart: View {
 
             Chart {
                 ForEach(months, id: \.month) { month in
-                    let eur = month.costUSD * ModelPricing.usdToEur
+                    let eur = month.costEUR
                     let isHovered = hovered?.month == month.month
                     BarMark(x: .value("Mois", month.month, unit: .month),
                             yStart: .value("€", 0), yEnd: .value("€", eur), width: .ratio(0.7))
                         .foregroundStyle(Self.barColor.opacity(hovered == nil || isHovered ? 1 : 0.55))
                         .cornerRadius(2)
-                    if let projected = month.projectedUSD.map({ $0 * ModelPricing.usdToEur }), projected > eur {
+                    if let projected = month.projectedEUR, projected > eur {
                         BarMark(x: .value("Mois", month.month, unit: .month),
                                 yStart: .value("€", eur), yEnd: .value("€", projected), width: .ratio(0.7))
                             .foregroundStyle(Self.barColor.opacity(0.25))

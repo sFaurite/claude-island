@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // maj-tarifs.mjs
-// Vérifie chaque semaine les tarifs de l'API et le taux USD → EUR, et corrige
-// le bloc <tarifs> de refresh-claude-stats.mjs quand ils ont changé.
+// Vérifie chaque semaine les tarifs de l'API et corrige le bloc <tarifs> de
+// refresh-claude-stats.mjs quand ils ont changé ; tient à jour les taux USD → EUR.
 //
 // Usage : node maj-tarifs.mjs [--dry-run] [--retroactif]
 //
@@ -13,22 +13,26 @@
 // Sources :
 //   - tarifs : platform.claude.com/docs/en/about-claude/pricing.md (table « Model pricing »,
 //     recherche web, contrôle du mode rapide ×2)
-//   - taux   : API de la BCE, moyenne des cotations USD/EUR des 3 derniers mois, arrondie
-//     au centième (la règle de Claude Island)
+//   - taux   : API de la BCE, moyenne des cotations USD/EUR de chaque mois depuis
+//     janvier 2026, écrite dans ~/.claude-island/taux-mensuels.json. Un coût est converti
+//     au taux de son mois ; seul le mois en cours (moyenne à date) évolue encore.
 //
-// Effets, seulement en cas de changement :
+// Effets, en cas de changement de tarif :
 //   1. réécrit le bloc <tarifs> dans la copie du dépôt ET dans la copie exécutée
 //      (~/.claude/scripts/refresh-claude-stats.mjs) ;
-//   2. relance refresh-claude-stats.mjs : tout l'historique est recalculé avec la
-//      nouvelle grille (les transcriptions sont gardées), et stats-cache.json porte
-//      la grille et le taux que lisent Claude Island et le mod « fil » ;
-//   3. prévient par une notification macOS.
+//   2. prévient par une notification macOS.
+// Puis, à chaque passage réussi, changement ou non, recalcule les caches :
+//   - refresh-claude-stats.mjs : tout l'historique est recalculé avec la
+//     nouvelle grille (les transcriptions sont gardées), et stats-cache.json porte
+//     la grille et les taux que lisent Claude Island, le mod « fil » et launchClaude ;
+//   - couts.py --maj : coûts par projet de launchClaude (~/Outils/CLI/launchClaude).
+// Réseau absent ou lent (réveil du Mac) : nouveaux essais après 1, 5 puis 15 minutes.
 // En cas d'échec ou de lecture douteuse : notification d'erreur, rien n'est modifié.
 // Journal : ~/.claude-island/tarifs-hebdo.log
 //
 // LaunchAgent : ~/Library/LaunchAgents/com.claude.tarifs-hebdo.plist (lundi 8 h)
 
-import { readFileSync, writeFileSync, appendFileSync, copyFileSync, mkdirSync } from 'fs';
+import { readFileSync, writeFileSync, appendFileSync, copyFileSync, existsSync, mkdirSync, renameSync } from 'fs';
 import { join } from 'path';
 import { homedir, tmpdir } from 'os';
 import { execFileSync } from 'child_process';
@@ -42,6 +46,9 @@ const CIBLES = process.env.TARIFS_CIBLES ? process.env.TARIFS_CIBLES.split(':') 
   join(HOME, '.claude', 'scripts', 'refresh-claude-stats.mjs'),
 ];
 const EXECUTEE = CIBLES.at(-1);
+const TAUX = process.env.CLAUDE_TAUX_MENSUELS || join(HOME, '.claude-island', 'taux-mensuels.json');
+const PREMIER_MOIS = '2026-01'; // premières transcriptions : 19/01/2026
+const COUTS_LAUNCHER = join(HOME, 'Outils', 'CLI', 'launchClaude', 'couts.py');
 const JOURNAL = join(HOME, '.claude-island', 'tarifs-hebdo.log');
 const URL_TARIFS = 'https://platform.claude.com/docs/en/about-claude/pricing.md';
 const URL_BCE = 'https://data-api.ecb.europa.eu/service/data/EXR/D.USD.EUR.SP00.A';
@@ -61,26 +68,58 @@ function notifier(titre, message) {
   try { execFileSync('osascript', ['-e', `display notification ${q(message)} with title ${q(titre)}`]); } catch {}
 }
 
+const ATTENTES_MIN = [1, 5, 15];
+
 async function lire(url) {
-  const r = await fetch(url, { headers: { 'User-Agent': 'claude-island-tarifs/1.0' }, signal: AbortSignal.timeout(30_000) });
-  if (!r.ok) throw new Error(`${url} : HTTP ${r.status}`);
-  return r.text();
+  for (let essai = 0; ; essai++) {
+    try {
+      const r = await fetch(url, { headers: { 'User-Agent': 'claude-island-tarifs/1.0' }, signal: AbortSignal.timeout(30_000) });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return await r.text();
+    } catch (e) {
+      const attente = ATTENTES_MIN[essai];
+      if (DRY || attente === undefined) throw new Error(`${url} : ${e.message}`);
+      journal(`nouvel essai dans ${attente} min - ${url} : ${e.message}`);
+      await new Promise(ok => setTimeout(ok, attente * 60_000));
+    }
+  }
+}
+
+/** Recalcule stats-cache.json, puis les coûts par projet de launchClaude. */
+function recalculer() {
+  const sortie = execFileSync(process.execPath, [EXECUTEE], { encoding: 'utf-8' }).trim();
+  journal(`recalcul : ${sortie}`);
+  if (!existsSync(COUTS_LAUNCHER)) return;
+  // Un échec ici ne remet pas en cause la mise à jour des tarifs.
+  try {
+    execFileSync('/usr/bin/env', ['python3', COUTS_LAUNCHER, '--maj'], { encoding: 'utf-8' });
+    journal('recalcul : coûts par projet de launchClaude à jour');
+  } catch (e) { journal(`ALERTE coûts de launchClaude non recalculés : ${e.message}`); }
 }
 
 // ── Taux BCE ──────────────────────────────────────────────────────────
 async function tauxBce() {
-  const debut = new Date(Date.now() - 92 * 86400_000).toISOString().slice(0, 10);
-  const csv = await lire(`${URL_BCE}?startPeriod=${debut}&format=csvdata`);
+  const csv = await lire(`${URL_BCE}?startPeriod=${PREMIER_MOIS}-01&format=csvdata`);
   const lignes = csv.trim().split('\n');
   const tete = lignes.shift().split(',');
   const iD = tete.indexOf('TIME_PERIOD'), iV = tete.indexOf('OBS_VALUE');
   const obs = lignes.map(l => l.split(',')).map(c => ({ date: c[iD], v: Number(c[iV]) })).filter(o => o.v > 0);
   if (obs.length < 40) throw new Error(`BCE : ${obs.length} cotations seulement`);
-  const moyenne = obs.reduce((s, o) => s + 1 / o.v, 0) / obs.length;
-  return {
-    taux: Math.round(moyenne * 100) / 100,
-    source: `moyenne BCE du ${obs[0].date} au ${obs.at(-1).date} (${moyenne.toFixed(4)}, ${obs.length} cotations)`,
-  };
+  const parMois = {};
+  for (const o of obs) (parMois[o.date.slice(0, 7)] ??= []).push(1 / o.v);
+  const usdToEurByMonth = Object.fromEntries(Object.entries(parMois).sort(([a], [b]) => a.localeCompare(b))
+    .map(([m, v]) => [m, Math.round(v.reduce((s, x) => s + x, 0) / v.length * 10000) / 10000]));
+  return { source: `moyennes mensuelles BCE, cotations jusqu'au ${obs.at(-1).date}`, usdToEurByMonth };
+}
+
+/** Écrit les taux mensuels ; un mois absent de la réponse de la BCE est gardé. */
+function ecrireTaux(bce) {
+  let avant = {};
+  try { avant = JSON.parse(readFileSync(TAUX, 'utf-8')).usdToEurByMonth ?? {}; } catch {}
+  const mois = Object.fromEntries(Object.entries({ ...avant, ...bce.usdToEurByMonth }).sort(([a], [b]) => a.localeCompare(b)));
+  writeFileSync(`${TAUX}.tmp`, JSON.stringify({ source: bce.source, usdToEurByMonth: mois }, null, 2) + '\n');
+  renameSync(`${TAUX}.tmp`, TAUX);
+  for (const [m, v] of Object.entries(mois)) if (avant[m] !== v) journal(`taux ${m} : ${avant[m] ?? 'nouveau'} → ${v}`);
 }
 
 // ── Grille de prix ────────────────────────────────────────────────────
@@ -138,7 +177,7 @@ function blocActuel(source) {
   if (i < 0 || j < i) throw new Error('balises <tarifs> introuvables dans refresh-claude-stats.mjs');
   const corps = source.slice(i + OUVRE.length, j);
   // Le bloc ne contient que des constantes littérales écrites par ce script.
-  const v = new Function(`${corps}; return { PRICING_SOURCE, USD_TO_EUR, USD_TO_EUR_SOURCE, WEB_SEARCH_USD, PRICING };`)();
+  const v = new Function(`${corps}; return { PRICING_SOURCE, WEB_SEARCH_USD, PRICING };`)();
   return { i, j, ...v };
 }
 
@@ -151,12 +190,10 @@ const tarif = ({ since, ...p }) => p;
 const ordre = (a, b) =>
   b[0].length - a[0].length || a[0].localeCompare(b[0]) || (b[1].since ?? '').localeCompare(a[1].since ?? '');
 
-function ecrireBloc({ source, taux, tauxSource, webSearch, grille }) {
+function ecrireBloc({ source, webSearch, grille }) {
   const lignes = [...grille].sort(ordre);
   return [
     `const PRICING_SOURCE = '${source}';`,
-    `const USD_TO_EUR = ${nombre(taux)};`,
-    `const USD_TO_EUR_SOURCE = '${tauxSource}';`,
     `const WEB_SEARCH_USD = ${nombre(webSearch * 1000)} / 1000;`,
     'const PRICING = [',
     ...lignes.map(([m, p]) => `  ['${m}', ${objet(p)}],`),
@@ -165,7 +202,7 @@ function ecrireBloc({ source, taux, tauxSource, webSearch, grille }) {
   ].join('\n');
 }
 
-function verifier(modeles, webSearch, taux) {
+function verifier(modeles, webSearch, tauxParMois) {
   const probleme = [];
   if (modeles.size < 10) probleme.push(`${modeles.size} modèles lus seulement`);
   if (!modeles.has('opus-5-5')) probleme.push('Opus 5.5 absent de la table');
@@ -176,7 +213,8 @@ function verifier(modeles, webSearch, taux) {
     if (p.read >= p.input || p.output <= p.input) probleme.push(`${m} : grille incohérente`);
   }
   if (!(webSearch > 0 && webSearch < 1)) probleme.push(`recherche web illisible (${webSearch})`);
-  if (!(taux > 0.5 && taux < 1.5)) probleme.push(`taux invraisemblable (${taux})`);
+  for (const [m, taux] of Object.entries(tauxParMois))
+    if (!(taux > 0.5 && taux < 1.5)) probleme.push(`taux invraisemblable en ${m} (${taux})`);
   return probleme;
 }
 
@@ -184,8 +222,11 @@ function verifier(modeles, webSearch, taux) {
 try {
   const [md, bce] = await Promise.all([lire(URL_TARIFS), tauxBce()]);
   const site = grilleDuSite(md);
-  const probleme = verifier(site.modeles, site.webSearch, bce.taux);
+  const probleme = verifier(site.modeles, site.webSearch, bce.usdToEurByMonth);
   if (probleme.length) throw new Error(`lecture douteuse, rien modifié : ${probleme.join(' ; ')}`);
+
+  if (DRY) console.log(bce);
+  else ecrireTaux(bce);
 
   const source = readFileSync(CIBLES[0], 'utf-8');
   const actuel = blocActuel(source);
@@ -209,20 +250,17 @@ try {
     }
   }
   if (site.webSearch !== actuel.WEB_SEARCH_USD) changements.push(`recherche web : ${actuel.WEB_SEARCH_USD} → ${site.webSearch} $`);
-  const tauxChange = bce.taux !== actuel.USD_TO_EUR;
-  if (tauxChange) changements.push(`taux USD → EUR : ${actuel.USD_TO_EUR} → ${bce.taux}`);
   for (const a of site.alertes) journal(`ALERTE ${a}`);
   if (site.alertes.length) notifier('Tarifs Claude : à vérifier', site.alertes.join(' ; '));
 
   if (changements.length === 0) {
-    journal(`RAS - grille et taux inchangés (BCE ${bce.source})`);
+    journal(`RAS - grille inchangée (${bce.source})`);
+    if (!DRY) recalculer();
     process.exit(0);
   }
 
   const bloc = ecrireBloc({
     source: `platform.claude.com/docs/en/about-claude/pricing (${aujourdhui})`,
-    taux: bce.taux,
-    tauxSource: tauxChange ? bce.source : actuel.USD_TO_EUR_SOURCE,
     webSearch: site.webSearch,
     grille,
   });
@@ -242,9 +280,8 @@ try {
     copyFileSync(cible, `${cible}.bak-${aujourdhui}`);
     writeFileSync(cible, nouveau);
   }
-  const sortie = execFileSync(process.execPath, [EXECUTEE], { encoding: 'utf-8' }).trim();
   for (const c of changements) journal(`CORRIGÉ ${c}`);
-  journal(`recalcul : ${sortie}`);
+  recalculer();
   notifier('Tarifs Claude mis à jour', `${changements.length} changement(s) : ${changements.join(' ; ')}`);
 } catch (e) {
   journal(`ERREUR ${e.message}`);

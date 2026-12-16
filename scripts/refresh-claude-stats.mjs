@@ -40,8 +40,9 @@ const CLAUDE_DIR = join(homedir(), '.claude');
 // message.id mais sessions/messages sont comptés par fichier (double compte).
 const VM_MIRROR_DIR = join(homedir(), '.claude-island', 'projects');
 const VM_ARCHIVE_DIR = join(homedir(), '.claude-island', 'archive');
+const LOCAL_PROJECTS = join(CLAUDE_DIR, 'projects');
 const CLI_PROJECT_ROOTS = [
-  join(CLAUDE_DIR, 'projects'),
+  LOCAL_PROJECTS,
   existsSync(VM_ARCHIVE_DIR) ? VM_ARCHIVE_DIR : VM_MIRROR_DIR,
 ];
 // Snapshot d'usage exporté depuis la VM (auto-snapshot.json reformaté) :
@@ -67,6 +68,9 @@ const CACHE_VERSION = 3;
 // SOURCE UNIQUE : la table et le taux sont recopiés dans stats-cache.json
 // (champ `pricing`), où l'app les lit pour chiffrer le compteur live et
 // convertir en euros, et où le mod « fil » de Claude Code lit le taux.
+// Taux : un par mois (moyenne BCE), dans ~/.claude-island/taux-mensuels.json, tenu
+// par maj-tarifs.mjs. Chaque coût est converti au taux de son mois : un mois
+// terminé ne bouge plus. `usdToEur` = taux du dernier mois connu (coûts du jour).
 // Ordre significatif : le 1er motif contenu dans l'id du modèle l'emporte
 // (le plus long d'abord : opus-5-5 avant opus-5, fable-5-2 avant fable-5).
 // `long` : tarif des requêtes dont le prompt (entrée + cache) dépasse `above`.
@@ -77,9 +81,7 @@ const CACHE_VERSION = 3;
 // Le bloc entre les balises est réécrit chaque semaine par maj-tarifs.mjs
 // (LaunchAgent com.claude.tarifs-hebdo) : ne pas l'éditer à la main.
 // <tarifs>
-const PRICING_SOURCE = 'platform.claude.com/docs/en/about-claude/pricing (2026-11-30)';
-const USD_TO_EUR = 0.89;
-const USD_TO_EUR_SOURCE = 'moyenne BCE du 2026-08-31 au 2026-11-27 (0.8874, 65 cotations)';
+const PRICING_SOURCE = 'platform.claude.com/docs/en/about-claude/pricing (2026-12-16)';
 const WEB_SEARCH_USD = 10 / 1000;
 const PRICING = [
   ['mythos-5-1', { input: 10, write5m: 12.5, write1h: 20, read: 0.25, output: 50 }],
@@ -107,6 +109,20 @@ const PRICING = [
 ];
 // </tarifs>
 const unpricedModels = new Set();
+
+const TAUX_FILE = process.env.CLAUDE_TAUX_MENSUELS || join(homedir(), '.claude-island', 'taux-mensuels.json');
+const USD_TO_EUR_REPLI = 0.9; // sans fichier de taux : moyenne BCE sept.-déc. 2026
+
+function loadRates() {
+  let parMois = {}, source = 'taux de repli';
+  try {
+    const t = JSON.parse(readFileSync(TAUX_FILE, 'utf-8'));
+    parMois = Object.fromEntries(Object.entries(t.usdToEurByMonth)
+      .filter(([m, v]) => /^\d{4}-\d{2}$/.test(m) && v > 0).sort(([a], [b]) => a.localeCompare(b)));
+    if (Object.keys(parMois).length) source = t.source;
+  } catch (e) { console.error(`Taux mensuels illisibles (${TAUX_FILE}) : ${e.message}`); }
+  return { usdToEur: Object.values(parMois).at(-1) ?? USD_TO_EUR_REPLI, usdToEurSource: source, usdToEurByMonth: parMois };
+}
 
 // `day` : le jour (UTC) de la réponse ; absent, le tarif actuel.
 function priceFor(model, day) {
@@ -327,6 +343,8 @@ function computeStats(files) {
   files = [...files.filter(f => !isSub(f)), ...files.filter(isSub)];
 
   for (const file of files) {
+    // Sessions de la VM et de Claude Desktop : part comptée à côté (otherSourcesUSD).
+    const otherSource = !file.startsWith(LOCAL_PROJECTS + '/');
     const entries = parseSessionFile(file);
     const sessionId = basename(file, '.jsonl');
 
@@ -412,7 +430,7 @@ function computeStats(files) {
       }
       if (addedTotal > 0 || addedCost > 0) {
         const day = msgDate.toISOString().split('T')[0];
-        for (const b of buckets) addDay(b.dailyModelTokens, day, model, addedTotal, addedCost);
+        for (const b of buckets) addDay(b.dailyModelTokens, day, model, addedTotal, addedCost, otherSource);
         const prof = dayProfile.get(day) || { io: 0, cacheCreation: 0, cost: 0 };
         prof.io += addedInput + addedOutput;
         prof.cacheCreation += addedCacheCreation;
@@ -481,8 +499,7 @@ function computeStats(files) {
     tokenMetric: 'input+cacheCreation+output',
     pricing: {
       source: PRICING_SOURCE,
-      usdToEur: USD_TO_EUR,
-      usdToEurSource: USD_TO_EUR_SOURCE,
+      ...loadRates(),
       webSearchUSD: WEB_SEARCH_USD,
       models: PRICING.map(([match, p]) => ({ match, ...p })),
     },
@@ -586,6 +603,9 @@ function serializeBucket(b) {
         date, tokensByModel: d.tokensByModel, costUSD: round2(d.costUSD),
         // Coût par modèle (panneau « Modèles » de l'app) — champ optionnel.
         costByModel: Object.fromEntries(Object.entries(d.costByModel).map(([m, c]) => [m, round2(c)])),
+        // Part de costUSD hors ~/.claude/projects (VM, Desktop) : ligne « VM et Desktop »
+        // de launchClaude, qui ne compte lui-même que les sessions locales.
+        otherSourcesUSD: round2(d.otherSourcesUSD),
       }))
       .sort((x, y) => x.date.localeCompare(y.date)),
     modelUsage: Object.fromEntries(Object.entries(b.modelUsage)
@@ -599,11 +619,12 @@ function serializeBucket(b) {
   };
 }
 
-function addDay(dailyModelTokens, day, model, tokens, cost) {
-  const d = dailyModelTokens.get(day) || { tokensByModel: {}, costByModel: {}, costUSD: 0 };
+function addDay(dailyModelTokens, day, model, tokens, cost, otherSource) {
+  const d = dailyModelTokens.get(day) || { tokensByModel: {}, costByModel: {}, costUSD: 0, otherSourcesUSD: 0 };
   d.tokensByModel[model] = (d.tokensByModel[model] || 0) + tokens;
   d.costByModel[model] = (d.costByModel[model] || 0) + cost;
   d.costUSD += cost;
+  if (otherSource) d.otherSourcesUSD += cost;
   dailyModelTokens.set(day, d);
 }
 
@@ -674,7 +695,7 @@ function ingestVmSnapshot(scannedSids, buckets, dayProfile) {
       mu.outputTokens += output;
       mu.cacheCreationInputTokens += cacheCreation;
       mu.costUSD += cost;
-      addDay(b.dailyModelTokens, day, model, input + output + cacheCreation, cost);
+      addDay(b.dailyModelTokens, day, model, input + output + cacheCreation, cost, true);
     }
     estimatedCacheCreation += cacheCreation;
     estimatedCostUSD += cost;

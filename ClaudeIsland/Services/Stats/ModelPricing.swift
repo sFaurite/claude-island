@@ -22,17 +22,31 @@ nonisolated struct ModelPrice: Codable, Sendable {
 }
 
 nonisolated struct ModelPricing: Codable, Sendable {
-    /// Taux USD → EUR : celui de stats-cache.json (`pricing.usdToEur`, moyenne BCE
-    /// sur 3 mois mise à jour chaque semaine par maj-tarifs.mjs), posé par
-    /// StatsReader à chaque lecture du cache ; 0,87 tant qu'aucun cache ne le donne.
-    nonisolated(unsafe) static var usdToEur = 0.87
+    /// Taux USD → EUR du mois en cours (`pricing.usdToEur` de stats-cache.json), posé
+    /// par StatsReader à chaque lecture du cache : coûts en direct (pulsation).
+    /// L'historique, lui, est converti par `rate(forDay:)`.
+    nonisolated(unsafe) static var usdToEur = 0.90
 
     let webSearchUSD: Double
     /// Absent des caches écrits avant le 13/11/2026.
     var usdToEur: Double?
+    /// Taux moyen BCE de chaque mois ("yyyy-MM"), tenu par maj-tarifs.mjs : un coût est
+    /// converti au taux de son mois, un mois terminé ne bouge donc plus. Absent des
+    /// caches écrits avant le 16/12/2026.
+    var usdToEurByMonth: [String: Double]?
     let models: [ModelPrice]
 
     static let empty = ModelPricing(webSearchUSD: 0, models: [])
+
+    /// Taux USD → EUR d'un jour "yyyy-MM-dd" : celui de son mois ; s'il manque (début de
+    /// mois, avant la mise à jour hebdomadaire), le dernier connu avant lui, sinon le premier.
+    func rate(forDay day: String) -> Double {
+        guard let rates = usdToEurByMonth, !rates.isEmpty else { return usdToEur ?? Self.usdToEur }
+        let month = String(day.prefix(7))
+        if let exact = rates[month] { return exact }
+        let key = rates.keys.filter { $0 < month }.max() ?? rates.keys.min()!
+        return rates[key]!
+    }
 
     /// Tarif d'un modèle (première correspondance de la table), nil = non tarifé.
     func price(for model: String) -> ModelPrice? {

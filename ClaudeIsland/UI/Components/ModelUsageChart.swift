@@ -40,8 +40,7 @@ enum ModelUsageStyle {
         return result
     }
 
-    static func formatEur(_ usd: Double) -> String {
-        let eur = usd * ModelPricing.usdToEur
+    static func formatEur(_ eur: Double) -> String {
         if eur >= 1_000 { return String(format: "%.1fk €", eur / 1_000) }
         if eur >= 10 { return String(format: "%.0f €", eur) }
         return String(format: "%.1f €", eur)

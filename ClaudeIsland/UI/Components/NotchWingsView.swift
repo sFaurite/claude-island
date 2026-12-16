@@ -1056,7 +1056,7 @@ struct NotchWingsView: View {
             }
         case "tokensAllTime":
             if let st = stats {
-                Text("Σ " + formatTokens(st.totalTokensAllTime) + " · " + formatEuros(st.totalCostAllTimeUSD))
+                Text("Σ " + formatTokens(st.totalTokensAllTime) + " · " + formatEuros(st.totalCostAllTimeEUR))
                     .font(boldFont).foregroundColor(.white.opacity(0.5))
                     .contentShape(Rectangle())
                     .onTapGesture { toggleSection(.tokensAllTime) }
@@ -1064,7 +1064,7 @@ struct NotchWingsView: View {
         case "tokensToday":
             if let st = stats {
                 let todayTokens = st.todayLiveTokens > 0 ? st.todayLiveTokens : st.totalTokens
-                Text("⇡ " + formatTokens(todayTokens) + " · " + formatEuros(st.todayCostUSD))
+                Text("⇡ " + formatTokens(todayTokens) + " · " + formatEuros(st.todayCostEUR))
                     .font(boldFont).foregroundColor(.white.opacity(0.7))
                     .contentShape(Rectangle())
                     .onTapGesture { toggleSection(.tokensToday) }
@@ -1074,7 +1074,7 @@ struct NotchWingsView: View {
                 HStack(spacing: 4) {
                     Text(formatShortDate(lastDate))
                         .font(boldFont).foregroundColor(.white.opacity(0.35))
-                    Text(formatTokens(st.lastDayTokens) + " · " + formatEuros(st.lastDayCostUSD))
+                    Text(formatTokens(st.lastDayTokens) + " · " + formatEuros(st.lastDayCostEUR))
                         .font(wingFont).foregroundColor(.white.opacity(0.5))
                 }
                 .contentShape(Rectangle())
@@ -1086,8 +1086,8 @@ struct NotchWingsView: View {
                 HStack(spacing: 2) {
                     Text("🏆").font(.system(size: fontSize - 3))
                     Text(recordByCost
-                         ? formatShortDate(rec.date) + " " + formatEuros(rec.costUSD) + " · " + formatTokens(rec.tokens)
-                         : formatShortDate(rec.date) + " " + formatTokens(rec.tokens) + " · " + formatEuros(rec.costUSD))
+                         ? formatShortDate(rec.date) + " " + formatEuros(rec.costEUR) + " · " + formatTokens(rec.tokens)
+                         : formatShortDate(rec.date) + " " + formatTokens(rec.tokens) + " · " + formatEuros(rec.costEUR))
                         .font(smallFont)
                 }
                 .foregroundColor(TerminalColors.amber.opacity(0.7))
@@ -1512,13 +1512,13 @@ struct NotchWingsView: View {
                 Spacer(minLength: 12)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Coût API").font(smallFont).foregroundColor(.white.opacity(0.4))
-                    Text(formatEuros(st.totalCostAllTimeUSD))
+                    Text(formatEuros(st.totalCostAllTimeEUR))
                         .font(boldFont).foregroundColor(.white.opacity(0.7))
                 }
                 Spacer(minLength: 12)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("€/\(unit)").font(smallFont).foregroundColor(.white.opacity(0.4))
-                    Text("~" + formatEuros(st.totalCostAllTimeUSD / divisor))
+                    Text("~" + formatEuros(st.totalCostAllTimeEUR / divisor))
                         .font(boldFont).foregroundColor(.white.opacity(0.6))
                 }
             }
@@ -1572,12 +1572,12 @@ struct NotchWingsView: View {
                     HStack(spacing: 0) {
                         Text(avg.label).frame(maxWidth: .infinity, alignment: .leading)
                             .foregroundColor(.white.opacity(0.5))
-                        Text(formatEuros(monthly ? avg.perFTEYearUSD / 12 : avg.perWorkdayUSD))
+                        Text(formatEuros(monthly ? avg.perFTEYearEUR / 12 : avg.perWorkdayEUR))
                             .frame(maxWidth: .infinity, alignment: .trailing)
                             .foregroundColor(.white.opacity(0.7))
-                        Text(formatEuros(avg.perFTEYearUSD)).frame(maxWidth: .infinity, alignment: .trailing)
+                        Text(formatEuros(avg.perFTEYearEUR)).frame(maxWidth: .infinity, alignment: .trailing)
                             .foregroundColor(TerminalColors.amber.opacity(0.8))
-                        Text(formatEuros(avg.perRealYearUSD)).frame(maxWidth: .infinity, alignment: .trailing)
+                        Text(formatEuros(avg.perRealYearEUR)).frame(maxWidth: .infinity, alignment: .trailing)
                             .foregroundColor(TerminalColors.amber.opacity(0.5))
                         Text("\(avg.workdays)").frame(maxWidth: .infinity, alignment: .trailing)
                             .foregroundColor(.white.opacity(0.35))
@@ -1729,7 +1729,7 @@ struct NotchWingsView: View {
         let ranked = ModelBreakdown.ranked(totals, maxModels: selection.maxModels, metric: metric)
         let familyTotals = ModelBreakdown.familyTotals(st.modelDays, period: period, metric: metric)
         let sumTokens = totals.reduce(0) { $0 + $1.tokens }
-        let sumCost = totals.reduce(0.0) { $0 + $1.costUSD }
+        let sumCost = totals.reduce(0.0) { $0 + $1.costEUR }
 
         VStack(alignment: .leading, spacing: 8) {
             // Ligne 1 : métrique et type d'affichage
@@ -1829,7 +1829,7 @@ struct NotchWingsView: View {
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Coût API").font(smallFont).foregroundColor(.white.opacity(0.4))
-                    Text(formatEuros(st.todayCostUSD))
+                    Text(formatEuros(st.todayCostEUR))
                         .font(boldFont).foregroundColor(.white.opacity(0.7))
                 }
                 VStack(alignment: .leading, spacing: 2) {
@@ -1850,9 +1850,9 @@ struct NotchWingsView: View {
                     Text("\(Int(pct))% du record (\(formatTokens(st.recordTokens)))")
                         .font(smallFont).foregroundColor(.white.opacity(0.4))
                 }
-                if st.costRecordCostUSD > 0 {
-                    let pct = st.todayCostUSD / st.costRecordCostUSD * 100
-                    Text("\(Int(pct))% du record en coût (\(formatEuros(st.costRecordCostUSD)))")
+                if st.costRecordCostEUR > 0 {
+                    let pct = st.todayCostEUR / st.costRecordCostEUR * 100
+                    Text("\(Int(pct))% du record en coût (\(formatEuros(st.costRecordCostEUR)))")
                         .font(smallFont).foregroundColor(.white.opacity(0.4))
                 }
             }
@@ -1930,7 +1930,7 @@ struct NotchWingsView: View {
                             .frame(width: 54, alignment: .trailing)
                         Text(formatTokens(entry.tokens))
                             .frame(width: 60, alignment: .trailing)
-                        Text(formatEuros(entry.costUSD))
+                        Text(formatEuros(entry.costEUR))
                             .frame(width: 60, alignment: .trailing)
                     }
                     .font(smallFont)
@@ -1965,7 +1965,7 @@ struct NotchWingsView: View {
         let rec = recordByCost ? byCost : byTokens
         let other = recordByCost ? byTokens : byCost
         let pctOfRecord: Double = recordByCost
-            ? (rec.costUSD > 0 ? st.todayCostUSD / rec.costUSD * 100 : 0)
+            ? (rec.costEUR > 0 ? st.todayCostEUR / rec.costEUR * 100 : 0)
             : (rec.tokens > 0 ? Double(todayTokens) / Double(rec.tokens) * 100 : 0)
         let highlight = TerminalColors.amber.opacity(0.9)
         let dim = TerminalColors.amber.opacity(0.6)
@@ -1993,14 +1993,14 @@ struct NotchWingsView: View {
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Coût API").font(smallFont).foregroundColor(.white.opacity(0.4))
-                    Text(formatEuros(rec.costUSD))
+                    Text(formatEuros(rec.costEUR))
                         .font(boldFont).foregroundColor(recordByCost ? highlight : dim)
                 }
             }
 
             // L'autre record, s'il tombe un autre jour
             if other.date != rec.date, !other.date.isEmpty {
-                Text("Record \(recordByCost ? "tokens" : "coût") : \(formatShortDate(other.date)) · \(formatTokens(other.tokens)) · \(formatEuros(other.costUSD))")
+                Text("Record \(recordByCost ? "tokens" : "coût") : \(formatShortDate(other.date)) · \(formatTokens(other.tokens)) · \(formatEuros(other.costEUR))")
                     .font(smallFont).foregroundColor(.white.opacity(0.4))
             }
 
@@ -2009,7 +2009,7 @@ struct NotchWingsView: View {
                     .font(boldFont).foregroundColor(highlight)
             } else if st.isToday {
                 Text(recordByCost
-                     ? "Aujourd'hui : \(formatEuros(st.todayCostUSD)) (\(Int(pctOfRecord))% du record)"
+                     ? "Aujourd'hui : \(formatEuros(st.todayCostEUR)) (\(Int(pctOfRecord))% du record)"
                      : "Aujourd'hui : \(formatTokens(todayTokens)) (\(Int(pctOfRecord))% du record)")
                     .font(smallFont).foregroundColor(.white.opacity(0.5))
             }
@@ -2524,9 +2524,8 @@ struct NotchWingsView: View {
         return fmt.date(from: dateStr)
     }
 
-    /// Coût équivalent API converti en euros (taux figé ModelPricing.usdToEur).
-    private func formatEuros(_ usd: Double) -> String {
-        let eur = usd * ModelPricing.usdToEur
+    /// Coût équivalent API, déjà en euros (converti par StatsReader au taux du mois).
+    private func formatEuros(_ eur: Double) -> String {
         if eur >= 1_000 {
             return String(format: "%.1fk €", eur / 1_000)
         } else if eur >= 10 {
@@ -2635,7 +2634,7 @@ private struct ActivityHeatmap: View {
     }
 
     private func metric(_ entry: HeatmapEntry) -> Double {
-        byCost ? entry.costUSD : Double(entry.tokenCount)
+        byCost ? entry.costEUR : Double(entry.tokenCount)
     }
 
     private func percentile75() -> Double {
@@ -2716,7 +2715,7 @@ private struct DetailActivityHeatmap: View {
         let date: Date
         let messageCount: Int
         let tokenCount: Int
-        let costUSD: Double
+        let costEUR: Double
         let inRange: Bool
         let isRecord: Bool
     }
@@ -2819,21 +2818,20 @@ private struct DetailActivityHeatmap: View {
     private func cellText(for cell: Cell) -> String {
         let dateStr = Self.tooltipDateFormatter.string(from: cell.date)
         let tokenStr = formatTokensCompact(cell.tokenCount) + " tokens"
-        let costStr = formatEurosCompact(cell.costUSD)
+        let costStr = formatEurosCompact(cell.costEUR)
         let values = byCost ? "\(costStr) · \(tokenStr)" : "\(tokenStr) · \(costStr)"
         return "\(dateStr)\n\(cell.messageCount) msgs · \(values)"
     }
 
     private func metric(_ entry: HeatmapEntry) -> Double {
-        byCost ? entry.costUSD : Double(entry.tokenCount)
+        byCost ? entry.costEUR : Double(entry.tokenCount)
     }
 
     private func metric(_ cell: Cell) -> Double {
-        byCost ? cell.costUSD : Double(cell.tokenCount)
+        byCost ? cell.costEUR : Double(cell.tokenCount)
     }
 
-    private func formatEurosCompact(_ usd: Double) -> String {
-        let eur = usd * ModelPricing.usdToEur
+    private func formatEurosCompact(_ eur: Double) -> String {
         if eur >= 1_000 { return String(format: "%.1fk €", eur / 1_000) }
         if eur >= 10 { return String(format: "%.0f €", eur) }
         return String(format: "%.1f €", eur)
@@ -2891,7 +2889,7 @@ private struct DetailActivityHeatmap: View {
             let day = calendar.startOfDay(for: entry.date)
             msgLookup[day] = entry.messageCount
             tokLookup[day] = entry.tokenCount
-            costLookup[day] = entry.costUSD
+            costLookup[day] = entry.costEUR
         }
 
         let firstDay = calendar.startOfDay(for: firstEntry.date)
@@ -2911,7 +2909,7 @@ private struct DetailActivityHeatmap: View {
                     date: day,
                     messageCount: inRange ? (msgLookup[day] ?? 0) : 0,
                     tokenCount: inRange ? (tokLookup[day] ?? 0) : 0,
-                    costUSD: inRange ? (costLookup[day] ?? 0) : 0,
+                    costEUR: inRange ? (costLookup[day] ?? 0) : 0,
                     inRange: inRange,
                     isRecord: recordDay != nil && day == recordDay
                 ))

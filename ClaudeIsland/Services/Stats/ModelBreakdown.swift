@@ -57,7 +57,7 @@ nonisolated struct ModelInfo: Hashable, Sendable {
 struct ModelDayUsage: Sendable {
     let date: String                  // "yyyy-MM-dd"
     let tokens: [String: Int]
-    let costUSD: [String: Double]
+    let costEUR: [String: Double]
 }
 
 enum ModelMetric: String, CaseIterable, Sendable {
@@ -108,11 +108,11 @@ enum ModelPeriod: String, CaseIterable, Sendable {
 struct ModelTotal: Identifiable, Sendable {
     let info: ModelInfo
     let tokens: Int
-    let costUSD: Double
+    let costEUR: Double
     var id: String { info.id }
 
     func value(_ metric: ModelMetric) -> Double {
-        metric == .cost ? costUSD : Double(tokens)
+        metric == .cost ? costEUR : Double(tokens)
     }
 }
 
@@ -170,11 +170,11 @@ enum ModelBreakdown {
         var cost: [String: Double] = [:]
         for day in filterDays(days, period: selection.period, now: now) {
             for (id, t) in day.tokens { tokens[id, default: 0] += t }
-            for (id, c) in day.costUSD { cost[id, default: 0] += c }
+            for (id, c) in day.costEUR { cost[id, default: 0] += c }
         }
         return Set(tokens.keys).union(cost.keys).compactMap { id -> ModelTotal? in
             guard let info = visible(id, hidden: selection.hiddenFamilies) else { return nil }
-            let total = ModelTotal(info: info, tokens: tokens[id] ?? 0, costUSD: cost[id] ?? 0)
+            let total = ModelTotal(info: info, tokens: tokens[id] ?? 0, costEUR: cost[id] ?? 0)
             return total.value(.tokens) > 0 || total.value(.cost) > 0 ? total : nil
         }
         .sorted { $0.value(selection.metric) > $1.value(selection.metric) }
@@ -200,7 +200,7 @@ enum ModelBreakdown {
         let tail = totals.dropFirst(maxModels)
         let rest = ModelTotal(info: restInfo,
                               tokens: tail.reduce(0) { $0 + $1.tokens },
-                              costUSD: tail.reduce(0) { $0 + $1.costUSD })
+                              costEUR: tail.reduce(0) { $0 + $1.costEUR })
         return rest.value(metric) > 0 ? head + [rest] : head
     }
 
@@ -236,9 +236,9 @@ enum ModelBreakdown {
         for day in days {
             if let cutoffKey, day.date < cutoffKey { continue }
             guard let date = formatter.date(from: day.date) else { continue }
-            for id in Set(day.tokens.keys).union(day.costUSD.keys) {
+            for id in Set(day.tokens.keys).union(day.costEUR.keys) {
                 guard top.contains(id) || tail.contains(id) else { continue }
-                let value = selection.metric == .cost ? (day.costUSD[id] ?? 0) : Double(day.tokens[id] ?? 0)
+                let value = selection.metric == .cost ? (day.costEUR[id] ?? 0) : Double(day.tokens[id] ?? 0)
                 guard value > 0 else { continue }
                 grid[bucket(date), default: [:]][top.contains(id) ? id : restId, default: 0] += value
             }

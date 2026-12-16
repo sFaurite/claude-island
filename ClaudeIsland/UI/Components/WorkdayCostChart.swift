@@ -30,13 +30,11 @@ struct WorkdayCostChart: View {
         }
 
         func eur(_ point: WorkdayCostPoint) -> Double? {
-            let usd: Double?
             switch self {
-            case .d30:   usd = point.d30USD
-            case .d90:   usd = point.d90USD
-            case .total: usd = point.totalUSD
+            case .d30:   return point.d30EUR
+            case .d90:   return point.d90EUR
+            case .total: return point.totalEUR
             }
-            return usd.map { $0 * ModelPricing.usdToEur }
         }
     }
 
