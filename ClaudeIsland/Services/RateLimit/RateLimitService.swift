@@ -280,7 +280,7 @@ actor RateLimitService {
             logger.error("/api/oauth/usage: fenêtre illisible (\(String(describing: any), privacy: .public))")
             throw RateLimitError.invalidResponse
         }
-        let reset = (dict["resets_at"] as? String).flatMap { isoFormatter.date(from: $0) } ?? Date()
+        let reset = (dict["resets_at"] as? String).flatMap(parseISO) ?? Date()
         return (percent / 100.0, reset)
     }
 
@@ -305,7 +305,7 @@ actor RateLimitService {
         // `resets_at` est nul tant qu'aucune activité n'a ancré la fenêtre hebdo
         // Fable (semaine encore vierge) ; la fenêtre Fable étant calée sur la
         // fenêtre hebdo générale, on retombe alors sur son reset.
-        let reset = (entry["resets_at"] as? String).flatMap { isoFormatter.date(from: $0) } ?? weeklyReset
+        let reset = (entry["resets_at"] as? String).flatMap(parseISO) ?? weeklyReset
         return (utilization: percent / 100.0, reset: reset)
     }
 
@@ -315,6 +315,17 @@ actor RateLimitService {
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return f
     }()
+
+    /// Même chose sans fraction (« 2026-12-19T06:00:00+00:00 ») : le formateur
+    /// à fractions la rejette, et le reset retombait alors sur « maintenant »
+    /// (délai vide dans les pastilles, constaté le 18/12/2026).
+    private static let isoFormatterNoFraction = ISO8601DateFormatter()
+
+    private static func parseISO(_ s: String) -> Date? {
+        if let d = isoFormatter.date(from: s) ?? isoFormatterNoFraction.date(from: s) { return d }
+        logger.error("/api/oauth/usage: resets_at illisible (\(s, privacy: .public))")
+        return nil
+    }
 
     // MARK: - Démo
 
