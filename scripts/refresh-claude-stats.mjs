@@ -81,7 +81,7 @@ const CACHE_VERSION = 3;
 // Le bloc entre les balises est réécrit chaque semaine par maj-tarifs.mjs
 // (LaunchAgent com.claude.tarifs-hebdo) : ne pas l'éditer à la main.
 // <tarifs>
-const PRICING_SOURCE = 'platform.claude.com/docs/en/about-claude/pricing (2026-12-16)';
+const PRICING_SOURCE = 'platform.claude.com/docs/en/about-claude/pricing (2026-12-22)';
 const WEB_SEARCH_USD = 10 / 1000;
 const PRICING = [
   ['mythos-5-1', { input: 10, write5m: 12.5, write1h: 20, read: 0.25, output: 50 }],
@@ -89,6 +89,7 @@ const PRICING = [
   ['sonnet-4-5', { input: 3, write5m: 3.75, write1h: 6, read: 0.3, output: 15 }],
   ['sonnet-4-6', { input: 3, write5m: 3.75, write1h: 6, read: 0.3, output: 15 }],
   ['sonnet-5-5', { input: 2, write5m: 2.5, write1h: 4, read: 0.1, output: 10 }],
+  ['sonnet-5-6', { input: 2, write5m: 2.5, write1h: 4, read: 0.1, output: 10 }],
   ['fable-5-1', { input: 10, write5m: 12.5, write1h: 20, read: 0.25, output: 50 }],
   ['fable-5-2', { input: 8, write5m: 10, write1h: 16, read: 0.2, output: 40 }],
   ['haiku-3-5', { input: 0.8, write5m: 1, write1h: 1.6, read: 0.08, output: 4 }],
@@ -101,6 +102,7 @@ const PRICING = [
   ['opus-4-7', { input: 5, write5m: 6.25, write1h: 10, read: 0.5, output: 25 }],
   ['opus-4-8', { input: 5, write5m: 6.25, write1h: 10, read: 0.5, output: 25 }],
   ['opus-5-5', { input: 4, write5m: 5, write1h: 8, read: 0.2, output: 20 }],
+  ['opus-5-6', { input: 4, write5m: 5, write1h: 8, read: 0.2, output: 20 }],
   ['sonnet-4', { input: 3, write5m: 3.75, write1h: 6, read: 0.3, output: 15 }],
   ['sonnet-5', { input: 2, write5m: 2.5, write1h: 4, read: 0.2, output: 10 }],
   ['fable-5', { input: 10, write5m: 12.5, write1h: 20, read: 1, output: 50 }],
@@ -109,6 +111,10 @@ const PRICING = [
 ];
 // </tarifs>
 const unpricedModels = new Set();
+// Modèles chiffrés au prix d'une version antérieure, faute de tarif à eux : « opus-5-6 »
+// contient « opus-5 ». Prix provisoire, signalé, corrigé sur tout l'historique dès que
+// maj-tarifs.mjs connaît le modèle.
+const provisionalModels = new Map();
 
 const TAUX_FILE = process.env.CLAUDE_TAUX_MENSUELS || join(homedir(), '.claude-island', 'taux-mensuels.json');
 const USD_TO_EUR_REPLI = 0.9; // sans fichier de taux : moyenne BCE sept.-déc. 2026
@@ -127,7 +133,11 @@ function loadRates() {
 // `day` : le jour (UTC) de la réponse ; absent, le tarif actuel.
 function priceFor(model, day) {
   for (const [pattern, p] of PRICING) {
-    if (model.includes(pattern) && (!p.since || !day || p.since <= day)) return p;
+    if (model.includes(pattern) && (!p.since || !day || p.since <= day)) {
+      // Un numéro de version suit le motif (une date, elle, a 8 chiffres).
+      if (/^-\d{1,2}(?!\d)/.test(model.slice(model.indexOf(pattern) + pattern.length))) provisionalModels.set(model, pattern);
+      return p;
+    }
   }
   if (model !== '<synthetic>') unpricedModels.add(model);
   return null;
@@ -504,6 +514,7 @@ function computeStats(files) {
       models: PRICING.map(([match, p]) => ({ match, ...p })),
     },
     unpricedModels: [...unpricedModels],
+    provisionalModels: Object.fromEntries(provisionalModels),
     totalSpeculationTimeSavedMs,
     // Traçabilité de l'ingestion snapshot VM (champ ignoré par StatsReader).
     vmSnapshotIngested: vmSnapshot,
@@ -798,6 +809,9 @@ const snapInfo = cache.vmSnapshotIngested
   : '';
 if (cache.unpricedModels.length) {
   console.error(`Modèles sans tarif (coût compté 0) : ${cache.unpricedModels.join(', ')}`);
+}
+for (const [model, pattern] of Object.entries(cache.provisionalModels)) {
+  console.error(`Tarif provisoire : ${model} compté au prix de ${pattern} ; lancer maj-tarifs.mjs`);
 }
 if (restoredDays) console.log(`Archive des jours : ${restoredDays} jour(s) réinjecté(s) (absents des transcripts).`);
 console.log(`→ ${cache.totalSessions} sessions, ${cache.totalMessages} messages, coût API ≈ ${cache.totalCostUSD.toFixed(0)} $, lastComputedDate: ${cache.lastComputedDate}${snapInfo}`);

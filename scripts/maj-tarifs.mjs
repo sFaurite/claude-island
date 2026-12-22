@@ -28,6 +28,10 @@
 //   - couts.py --maj : coûts par projet de launchClaude (~/Outils/CLI/launchClaude).
 // Réseau absent ou lent (réveil du Mac) : nouveaux essais après 1, 5 puis 15 minutes.
 // En cas d'échec ou de lecture douteuse : notification d'erreur, rien n'est modifié.
+// Les pannes annexes ne bloquent pas les tarifs, elles sont dites dans le journal :
+//   - BCE injoignable : les taux connus sont gardés ;
+//   - copie du dépôt introuvable (dossier déplacé) : la copie exécutée est mise à jour
+//     seule, avec une notification. (Le 21/12/2026, ce cas a fait manquer Opus 5.6.)
 // Journal : ~/.claude-island/tarifs-hebdo.log
 //
 // LaunchAgent : ~/Library/LaunchAgents/com.claude.tarifs-hebdo.plist (lundi 8 h)
@@ -42,7 +46,7 @@ const RETROACTIF = process.argv.includes('--retroactif');
 const HOME = homedir();
 // TARIFS_CIBLES (chemins séparés par « : », la copie exécutée en dernier) : tester sur des copies.
 const CIBLES = process.env.TARIFS_CIBLES ? process.env.TARIFS_CIBLES.split(':') : [
-  join(HOME, 'Outils', 'ClaudeIsland', 'claude-island', 'scripts', 'refresh-claude-stats.mjs'),
+  join(HOME, 'Outils', 'ClaudeIsland', 'scripts', 'refresh-claude-stats.mjs'),
   join(HOME, '.claude', 'scripts', 'refresh-claude-stats.mjs'),
 ];
 const EXECUTEE = CIBLES.at(-1);
@@ -220,15 +224,24 @@ function verifier(modeles, webSearch, tauxParMois) {
 
 // ── Principal ─────────────────────────────────────────────────────────
 try {
-  const [md, bce] = await Promise.all([lire(URL_TARIFS), tauxBce()]);
+  if (!existsSync(EXECUTEE)) throw new Error(`copie exécutée introuvable : ${EXECUTEE}`);
+  const cibles = CIBLES.filter(c => existsSync(c));
+  for (const c of CIBLES.filter(c => !cibles.includes(c))) {
+    journal(`ALERTE copie introuvable, non mise à jour : ${c}`);
+    notifier('Tarifs Claude : à vérifier', `Copie introuvable (dossier déplacé ?) : ${c}`);
+  }
+  const [md, bce] = await Promise.all([
+    lire(URL_TARIFS),
+    tauxBce().catch(e => { journal(`ALERTE taux BCE non lus, taux connus gardés : ${e.message}`); return null; }),
+  ]);
   const site = grilleDuSite(md);
-  const probleme = verifier(site.modeles, site.webSearch, bce.usdToEurByMonth);
+  const probleme = verifier(site.modeles, site.webSearch, bce?.usdToEurByMonth ?? {});
   if (probleme.length) throw new Error(`lecture douteuse, rien modifié : ${probleme.join(' ; ')}`);
 
   if (DRY) console.log(bce);
-  else ecrireTaux(bce);
+  else if (bce) ecrireTaux(bce);
 
-  const source = readFileSync(CIBLES[0], 'utf-8');
+  const source = readFileSync(cibles[0], 'utf-8');
   const actuel = blocActuel(source);
   let grille = [...actuel.PRICING].sort(ordre);
   const changements = [];
@@ -254,7 +267,7 @@ try {
   if (site.alertes.length) notifier('Tarifs Claude : à vérifier', site.alertes.join(' ; '));
 
   if (changements.length === 0) {
-    journal(`RAS - grille inchangée (${bce.source})`);
+    journal(`RAS - grille inchangée (${bce?.source ?? 'taux BCE non lus'})`);
     if (!DRY) recalculer();
     process.exit(0);
   }
@@ -276,7 +289,7 @@ try {
     console.log(bloc);
     process.exit(0);
   }
-  for (const cible of CIBLES) {
+  for (const cible of cibles) {
     copyFileSync(cible, `${cible}.bak-${aujourdhui}`);
     writeFileSync(cible, nouveau);
   }
