@@ -57,7 +57,6 @@ In Auto mode, wings appear when a terminal is in fullscreen:
 
 - **Notch UI** — Animated overlay that expands from the MacBook notch
 - **Live Session Monitoring** — Track multiple Claude Code sessions in real-time
-- **Permission Approvals** — Approve or deny tool executions directly from the notch
 - **Chat History** — View full conversation history with markdown rendering
 - **Auto-Setup** — Hooks install automatically on first launch
 
@@ -85,7 +84,7 @@ Or use the local deploy script to build and install to `/Applications`:
 
 Claude Island installs hooks into `~/.claude/hooks/` that communicate session state via a Unix socket. The app listens for events and displays them in the notch overlay.
 
-When Claude needs permission to run a tool, the notch expands with approve/deny buttons — no need to switch to the terminal.
+Permission requests are answered in the terminal, not in the notch: the app installs no `PermissionRequest` hook, and on launch it removes the one added by earlier versions.
 
 ### Screen Recording Permission
 
