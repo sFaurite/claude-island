@@ -216,6 +216,11 @@ struct NotchWingsView: View {
     @AppStorage("heatmapPanelWidth") private var heatmapPanelWidth: Double = 0
     @State private var heatmapDragWidth: CGFloat?
     @State private var heatmapHover: HeatmapHover?
+    /// Période du dégradé de la heatmap (secondes depuis 2001, 0 = borne absente) et
+    /// période provisoire pendant le glisser d'une barre.
+    @AppStorage("heatmapSelectionStart") private var heatmapSelectionStart: Double = 0
+    @AppStorage("heatmapSelectionEnd") private var heatmapSelectionEnd: Double = 0
+    @State private var heatmapSelectionDrag: HeatmapSelection?
     /// Position des panneaux déplacés (décalage x,y par section, JSON) et panneaux
     /// en pleine largeur (sections séparées par des virgules).
     @AppStorage("wingPanelOffsets") private var panelOffsetsRaw: String = ""
@@ -1338,8 +1343,8 @@ struct NotchWingsView: View {
     private static let heatmapStep = heatmapCell + heatmapGap
     private static let heatmapPadH: CGFloat = 12
     private static let heatmapPadV: CGFloat = 10
-    /// Colonne des jours (L, Ma…) et son espacement
-    private static let heatmapLabels: CGFloat = 14 + 4
+    /// Colonne des jours (L, Ma…) et marges de la grille, où se rangent les barres de sélection
+    private static let heatmapLabels: CGFloat = 14 + 2 * HeatmapSelectionBars.inset
     /// Sous la grille : place de l'ascenseur horizontal (en surimpression)
     private static let heatmapScrollerPad: CGFloat = 10
     private static let heatmapCaption: CGFloat = 28
@@ -1390,7 +1395,7 @@ struct NotchWingsView: View {
 
     private func heatmapDetail(_ st: DailyStats) -> some View {
         let width = heatmapDragWidth ?? heatmapWidth
-        let gridWidth = width - 2 * Self.heatmapPadH - Self.heatmapLabels
+        let gridWidth = width - 2 * Self.heatmapPadH - 14
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("Activité")
@@ -1408,7 +1413,7 @@ struct NotchWingsView: View {
             .frame(height: heatmapTitleHeight)
 
             VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .top, spacing: 4) {
+                HStack(alignment: .top, spacing: 0) {
                     VStack(spacing: 1.5) {
                         ForEach(Array(["L", "Ma", "Me", "J", "V", "S", "D"].enumerated()), id: \.offset) { _, day in
                             Text(day)
@@ -1426,15 +1431,19 @@ struct NotchWingsView: View {
                             byCost: recordByCost,
                             cellSize: Self.heatmapCell,
                             cellGap: Self.heatmapGap,
+                            selection: heatmapSelection,
+                            dragSelection: $heatmapSelectionDrag,
+                            onSelect: storeHeatmapSelection,
                             hover: $heatmapHover
                         )
+                        .padding(.horizontal, HeatmapSelectionBars.inset)
                         .padding(.bottom, Self.heatmapScrollerPad)
                         .frame(minWidth: gridWidth, alignment: .leading)
                     }
                     .defaultScrollAnchor(.trailing)
                     .frame(width: gridWidth)
                 }
-                heatmapCaption
+                heatmapCaption(st.heatmapEntries)
             }
         }
         .padding(.vertical, Self.heatmapPadV)
@@ -1450,29 +1459,63 @@ struct NotchWingsView: View {
         .clipShape(RoundedRectangle(cornerRadius: wingCornerRadius))
     }
 
+    private var heatmapSelection: HeatmapSelection {
+        func date(_ t: Double) -> Date? { t == 0 ? nil : Date(timeIntervalSinceReferenceDate: t) }
+        return HeatmapSelection(start: date(heatmapSelectionStart), end: date(heatmapSelectionEnd))
+    }
+
+    private func storeHeatmapSelection(_ selection: HeatmapSelection) {
+        heatmapSelectionStart = selection.start?.timeIntervalSinceReferenceDate ?? 0
+        heatmapSelectionEnd = selection.end?.timeIntervalSinceReferenceDate ?? 0
+    }
+
+    private static let heatmapPeriodFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "dd/MM/yy"
+        return f
+    }()
+
+    /// Période du dégradé : jours extrêmes et maximum, qui donne la couleur la plus chaude.
+    private func heatmapPeriodText(_ entries: [HeatmapEntry], _ selection: HeatmapSelection) -> HeatmapHover {
+        let kept = entries.filter { selection.contains(Calendar.current.startOfDay(for: $0.date)) }
+        guard let first = kept.map(\.date).min(), let last = kept.map(\.date).max() else {
+            return HeatmapHover(date: "Dégradé : aucun jour dans la période",
+                                stats: "double-clic sur une barre : tout l'historique", isRecord: false)
+        }
+        let peak = recordByCost ? formatEuros(kept.map(\.costEUR).max() ?? 0)
+                                : formatTokens(kept.map(\.tokenCount).max() ?? 0) + " tokens"
+        let f = Self.heatmapPeriodFormatter
+        return HeatmapHover(date: "Dégradé : \(f.string(from: first)) → \(f.string(from: last))",
+                            stats: "max \(peak) · double-clic : tout l'historique", isRecord: false)
+    }
+
     /// Légende du jour survolé : date (🏆 si record) puis messages, tokens et coût.
-    private var heatmapCaption: some View {
-        let isRecord = heatmapHover?.isRecord == true
+    /// À défaut, ou pendant le glisser d'une barre : la période du dégradé.
+    private func heatmapCaption(_ entries: [HeatmapEntry]) -> some View {
+        let selection = heatmapSelectionDrag ?? heatmapSelection
+        let period = selection.isFull ? nil : heatmapPeriodText(entries, selection)
+        let shown = heatmapSelectionDrag != nil ? period : (heatmapHover ?? period)
+        let isRecord = shown?.isRecord == true
         return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 4) {
                 Text("🏆")
                     .font(.system(size: 10))
                     .opacity(isRecord ? 1 : 0)
-                Text(heatmapHover?.date ?? " ")
+                Text(shown?.date ?? " ")
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundColor(isRecord ? TerminalColors.amber : .white.opacity(0.7))
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
             }
-            Text(heatmapHover?.stats ?? " ")
+            Text(shown?.stats ?? " ")
                 .font(.system(size: 9, weight: .medium, design: .monospaced))
                 .foregroundColor(isRecord ? TerminalColors.amber.opacity(0.7) : .white.opacity(0.5))
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
         }
-        .opacity(heatmapHover == nil ? 0 : 1)
+        .opacity(shown == nil ? 0 : 1)
         .frame(height: Self.heatmapCaption, alignment: .topLeading)
-        .animation(.easeOut(duration: 0.15), value: heatmapHover == nil)
+        .animation(.easeOut(duration: 0.15), value: shown == nil)
     }
 
     private func tokensAllTimeDetail(_ st: DailyStats) -> some View {
@@ -2705,11 +2748,17 @@ private struct DetailActivityHeatmap: View {
     var byCost: Bool = false
     var cellSize: CGFloat = 6
     var cellGap: CGFloat = 1
+    /// Période du dégradé, et période provisoire pendant le glisser d'une barre
+    var selection: HeatmapSelection
+    @Binding var dragSelection: HeatmapSelection?
+    let onSelect: (HeatmapSelection) -> Void
     @Binding var hover: HeatmapHover?
 
     /// Rangée des repères de mois, au-dessus de la grille.
     static let monthRowHeight: CGFloat = 10
     static let monthRowSpacing: CGFloat = 2
+    /// Jours hors de la période du dégradé : presque transparents.
+    private static let outsideOpacity = 0.12
 
     struct Cell {
         let date: Date
@@ -2736,8 +2785,11 @@ private struct DetailActivityHeatmap: View {
 
     var body: some View {
         let grid = buildGrid()
-        let maxValue = entries.map(metric).max() ?? 1
-        let p75 = percentile75()
+        let period = dragSelection ?? selection
+        // L'échelle des couleurs ne dépend que des jours de la période.
+        let scale = entries.filter { period.contains(Calendar.current.startOfDay(for: $0.date)) }.map(metric)
+        let maxValue = scale.max() ?? 1
+        let p75 = percentile75(scale)
         VStack(alignment: .leading, spacing: Self.monthRowSpacing) {
             monthRow(grid)
             HStack(alignment: .top, spacing: 0) {
@@ -2755,6 +2807,7 @@ private struct DetailActivityHeatmap: View {
                                             .allowsHitTesting(false)
                                         : nil
                                 )
+                                .opacity(period.contains(cell.date) ? 1 : Self.outsideOpacity)
                                 .padding(cellGap / 2)
                                 .contentShape(Rectangle())
                                 .onHover { hovering in
@@ -2768,6 +2821,11 @@ private struct DetailActivityHeatmap: View {
                         }
                     }
                 }
+            }
+            .overlay(alignment: .topLeading) {
+                HeatmapSelectionBars(mondays: grid.compactMap { $0.first?.date },
+                                     step: cellSize + cellGap, height: 7 * (cellSize + cellGap),
+                                     selection: selection, dragSelection: $dragSelection, onSelect: onSelect)
             }
         }
     }
@@ -2843,8 +2901,8 @@ private struct DetailActivityHeatmap: View {
         return "\(count)"
     }
 
-    private func percentile75() -> Double {
-        let nonZero = entries.map(metric).filter { $0 > 0 }.sorted()
+    private func percentile75(_ values: [Double]) -> Double {
+        let nonZero = values.filter { $0 > 0 }.sorted()
         guard !nonZero.isEmpty else { return 1 }
         let index = Int(Double(nonZero.count - 1) * 0.75)
         return nonZero[index] > 0 ? nonZero[index] : 1
