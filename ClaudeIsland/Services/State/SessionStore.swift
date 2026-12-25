@@ -117,7 +117,12 @@ actor SessionStore {
 
     private func processHookEvent(_ event: HookEvent) async {
         let sessionId = event.sessionId
-        let isNewSession = sessions[sessionId] == nil
+
+        // A session starts with an empty history (also when resumed): have the parser return all of it again
+        if sessions[sessionId] == nil {
+            await ConversationParser.shared.resetState(for: sessionId)
+        }
+
         var session = sessions[sessionId] ?? createSession(from: event)
 
 
@@ -134,6 +139,7 @@ actor SessionStore {
         if event.status == "ended" {
             sessions.removeValue(forKey: sessionId)
             cancelPendingSync(sessionId: sessionId)
+            await ConversationParser.shared.resetState(for: sessionId)
             return
         }
 
@@ -485,13 +491,16 @@ actor SessionStore {
     // MARK: - File Update Processing
 
     private func processFileUpdate(_ payload: FileUpdatePayload) async {
-        guard var session = sessions[payload.sessionId] else { return }
+        guard let sessionCwd = sessions[payload.sessionId]?.cwd else { return }
 
         // Update conversationInfo from JSONL (summary, lastMessage, etc.)
         let conversationInfo = await ConversationParser.shared.parse(
             sessionId: payload.sessionId,
-            cwd: session.cwd
+            cwd: sessionCwd
         )
+
+        // Read the session after the await, so that hook events handled meanwhile are not overwritten
+        guard var session = sessions[payload.sessionId] else { return }
         session.conversationInfo = conversationInfo
 
         // Handle /clear reconciliation - remove items that no longer exist in parser state
@@ -526,89 +535,53 @@ actor SessionStore {
             Self.logger.debug("Clear reconciliation: kept \(session.chatItems.count) of \(previousCount) items")
         }
 
-        if payload.isIncremental {
-            let existingIds = Set(session.chatItems.map { $0.id })
+        let existingIds = Set(session.chatItems.map { $0.id })
+        var indexById = Dictionary(
+            session.chatItems.enumerated().map { ($1.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
 
-            for message in payload.messages {
-                for (blockIndex, block) in message.content.enumerated() {
-                    if case .toolUse(let tool) = block {
-                        if let idx = session.chatItems.firstIndex(where: { $0.id == tool.id }) {
-                            if case .toolCall(let existingTool) = session.chatItems[idx].type {
-                                session.chatItems[idx] = ChatHistoryItem(
-                                    id: tool.id,
-                                    type: .toolCall(ToolCallItem(
-                                        name: tool.name,
-                                        input: tool.input,
-                                        status: existingTool.status,
-                                        result: existingTool.result,
-                                        structuredResult: existingTool.structuredResult,
-                                        subagentTools: existingTool.subagentTools
-                                    )),
-                                    timestamp: message.timestamp
-                                )
-                            }
-                            continue
+        for message in payload.messages {
+            for (blockIndex, block) in message.content.enumerated() {
+                if case .toolUse(let tool) = block {
+                    if let idx = indexById[tool.id] {
+                        if case .toolCall(let existingTool) = session.chatItems[idx].type {
+                            session.chatItems[idx] = ChatHistoryItem(
+                                id: tool.id,
+                                type: .toolCall(ToolCallItem(
+                                    name: tool.name,
+                                    input: tool.input,
+                                    status: existingTool.status,
+                                    result: existingTool.result,
+                                    structuredResult: existingTool.structuredResult,
+                                    subagentTools: existingTool.subagentTools
+                                )),
+                                timestamp: message.timestamp
+                            )
                         }
-                    }
-
-                    let item = createChatItem(
-                        from: block,
-                        message: message,
-                        blockIndex: blockIndex,
-                        existingIds: existingIds,
-                        completedTools: payload.completedToolIds,
-                        toolResults: payload.toolResults,
-                        structuredResults: payload.structuredResults,
-                        toolTracker: &session.toolTracker
-                    )
-
-                    if let item = item {
-                        session.chatItems.append(item)
+                        continue
                     }
                 }
-            }
-        } else {
-            let existingIds = Set(session.chatItems.map { $0.id })
 
-            for message in payload.messages {
-                for (blockIndex, block) in message.content.enumerated() {
-                    if case .toolUse(let tool) = block {
-                        if let idx = session.chatItems.firstIndex(where: { $0.id == tool.id }) {
-                            if case .toolCall(let existingTool) = session.chatItems[idx].type {
-                                session.chatItems[idx] = ChatHistoryItem(
-                                    id: tool.id,
-                                    type: .toolCall(ToolCallItem(
-                                        name: tool.name,
-                                        input: tool.input,
-                                        status: existingTool.status,
-                                        result: existingTool.result,
-                                        structuredResult: existingTool.structuredResult,
-                                        subagentTools: existingTool.subagentTools
-                                    )),
-                                    timestamp: message.timestamp
-                                )
-                            }
-                            continue
-                        }
-                    }
+                let item = createChatItem(
+                    from: block,
+                    message: message,
+                    blockIndex: blockIndex,
+                    existingIds: existingIds,
+                    completedTools: payload.completedToolIds,
+                    toolResults: payload.toolResults,
+                    structuredResults: payload.structuredResults,
+                    toolTracker: &session.toolTracker
+                )
 
-                    let item = createChatItem(
-                        from: block,
-                        message: message,
-                        blockIndex: blockIndex,
-                        existingIds: existingIds,
-                        completedTools: payload.completedToolIds,
-                        toolResults: payload.toolResults,
-                        structuredResults: payload.structuredResults,
-                        toolTracker: &session.toolTracker
-                    )
-
-                    if let item = item {
-                        session.chatItems.append(item)
-                    }
+                if let item = item {
+                    indexById[item.id] = session.chatItems.count
+                    session.chatItems.append(item)
                 }
             }
+        }
 
+        if !payload.isIncremental {
             session.chatItems.sort { $0.timestamp < $1.timestamp }
         }
 
@@ -840,6 +813,7 @@ actor SessionStore {
     private func processSessionEnd(sessionId: String) async {
         sessions.removeValue(forKey: sessionId)
         cancelPendingSync(sessionId: sessionId)
+        await ConversationParser.shared.resetState(for: sessionId)
     }
 
     // MARK: - History Loading
@@ -933,14 +907,15 @@ actor SessionStore {
                 await self?.process(.clearDetected(sessionId: sessionId))
             }
 
-            guard !result.newMessages.isEmpty || result.clearDetected else {
+            // Tool results can come without any new message (e.g. a failed tool)
+            guard !result.newMessages.isEmpty || result.hasNewToolResults || result.clearDetected else {
                 return
             }
 
             let payload = FileUpdatePayload(
                 sessionId: sessionId,
                 cwd: cwd,
-                messages: result.newMessages,
+                messages: result.clearDetected ? result.allMessages : result.newMessages,
                 isIncremental: !result.clearDetected,
                 completedToolIds: result.completedToolIds,
                 toolResults: result.toolResults,

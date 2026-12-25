@@ -24,14 +24,32 @@ actor ConversationParser {
     /// Logger for conversation parser (nonisolated static for cross-context access)
     nonisolated static let logger = Logger(subsystem: "com.claudeisland", category: "Parser")
 
-    /// Cache of parsed conversation info, keyed by session file path
-    private var cache: [String: CachedInfo] = [:]
+    /// Running conversation info, keyed by session file path
+    private var infoState: [String: InfoParseState] = [:]
 
     private var incrementalState: [String: IncrementalParseState] = [:]
 
-    private struct CachedInfo {
-        let modificationDate: Date
-        let info: ConversationInfo
+    /// State for incremental conversation info: each field holds the latest value seen so far,
+    /// so only the lines appended since `lastFileOffset` need to be read
+    private struct InfoParseState {
+        var lastFileOffset: UInt64 = 0
+        var summary: String?
+        var lastMessage: String?
+        var lastMessageRole: String?
+        var lastToolName: String?
+        var firstUserMessage: String?
+        var lastUserMessageDate: Date?
+
+        var info: ConversationInfo {
+            ConversationInfo(
+                summary: summary,
+                lastMessage: lastMessage,
+                lastMessageRole: lastMessageRole,
+                lastToolName: lastToolName,
+                firstUserMessage: firstUserMessage,
+                lastUserMessageDate: lastUserMessageDate
+            )
+        }
     }
 
     /// State for incremental JSONL parsing
@@ -69,140 +87,157 @@ actor ConversationParser {
         }
     }
 
-    /// Parse a JSONL file to extract conversation info
-    /// Uses caching based on file modification time
+    /// Extract conversation info from a JSONL file
+    /// Only reads the lines appended since the last call
     func parse(sessionId: String, cwd: String) -> ConversationInfo {
-        let projectDir = cwd.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ".", with: "-")
-        let sessionFile = NSHomeDirectory() + "/.claude/projects/" + projectDir + "/" + sessionId + ".jsonl"
+        let sessionFile = Self.sessionFilePath(sessionId: sessionId, cwd: cwd)
 
-        let fileManager = FileManager.default
-        guard fileManager.fileExists(atPath: sessionFile),
-              let attrs = try? fileManager.attributesOfItem(atPath: sessionFile),
-              let modDate = attrs[.modificationDate] as? Date else {
-            return ConversationInfo(summary: nil, lastMessage: nil, lastMessageRole: nil, lastToolName: nil, firstUserMessage: nil, lastUserMessageDate: nil)
+        guard let fileSize = Self.fileSize(atPath: sessionFile) else {
+            return InfoParseState().info
         }
 
-        if let cached = cache[sessionFile], cached.modificationDate == modDate {
-            return cached.info
+        var state = infoState[sessionFile] ?? InfoParseState()
+        if fileSize < state.lastFileOffset {
+            state = InfoParseState()
         }
 
-        guard let data = fileManager.contents(atPath: sessionFile),
-              let content = String(data: data, encoding: .utf8) else {
-            return ConversationInfo(summary: nil, lastMessage: nil, lastMessageRole: nil, lastToolName: nil, firstUserMessage: nil, lastUserMessageDate: nil)
+        if fileSize > state.lastFileOffset {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+
+            state.lastFileOffset = Self.forEachLine(inFile: sessionFile, from: state.lastFileOffset) { line in
+                guard let json = Self.jsonObject(from: line) else { return }
+                Self.updateInfo(&state, with: json, formatter: formatter)
+            }
+            infoState[sessionFile] = state
         }
 
-        let info = parseContent(content)
-        cache[sessionFile] = CachedInfo(modificationDate: modDate, info: info)
-
-        return info
+        return state.info
     }
 
-    /// Parse JSONL content
-    private func parseContent(_ content: String) -> ConversationInfo {
-        let lines = content.components(separatedBy: "\n").filter { !$0.isEmpty }
+    /// Fold one JSONL entry into the running conversation info
+    private static func updateInfo(_ state: inout InfoParseState, with json: [String: Any], formatter: ISO8601DateFormatter) {
+        guard let type = json["type"] as? String else { return }
 
-        var summary: String?
-        var lastMessage: String?
-        var lastMessageRole: String?
-        var lastToolName: String?
-        var firstUserMessage: String?
-        var lastUserMessageDate: Date?
-
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-
-        for line in lines {
-            guard let lineData = line.data(using: .utf8),
-                  let json = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
-                continue
+        if type == "summary" {
+            if let summaryText = json["summary"] as? String {
+                state.summary = summaryText
             }
+            return
+        }
 
-            let type = json["type"] as? String
-            let isMeta = json["isMeta"] as? Bool ?? false
+        guard type == "user" || type == "assistant",
+              json["isMeta"] as? Bool != true,
+              let message = json["message"] as? [String: Any] else { return }
 
-            if type == "user" && !isMeta {
-                if let message = json["message"] as? [String: Any],
-                   let msgContent = message["content"] as? String {
-                    if !msgContent.hasPrefix("<command-name>") && !msgContent.hasPrefix("<local-command") && !msgContent.hasPrefix("Caveat:") {
-                        firstUserMessage = Self.truncateMessage(msgContent, maxLength: 50)
-                        break
-                    }
+        if let content = message["content"] as? String {
+            guard !content.hasPrefix("<command-name>"),
+                  !content.hasPrefix("<local-command"),
+                  !content.hasPrefix("Caveat:") else { return }
+
+            state.lastMessage = truncateMessage(content, maxLength: 80)
+            state.lastMessageRole = type
+            state.lastToolName = nil
+
+            if type == "user" {
+                if state.firstUserMessage == nil {
+                    state.firstUserMessage = truncateMessage(content, maxLength: 50)
+                }
+                state.lastUserMessageDate = (json["timestamp"] as? String).flatMap { formatter.date(from: $0) }
+            }
+        } else if let contentArray = message["content"] as? [[String: Any]] {
+            for block in contentArray.reversed() {
+                let blockType = block["type"] as? String
+                if blockType == "tool_use" {
+                    let toolName = block["name"] as? String ?? "Tool"
+                    let toolInput = formatToolInput(block["input"] as? [String: Any], toolName: toolName)
+                    state.lastMessage = truncateMessage(toolInput, maxLength: 80)
+                    state.lastMessageRole = "tool"
+                    state.lastToolName = toolName
+                    break
+                } else if blockType == "text", let text = block["text"] as? String,
+                          !text.hasPrefix("[Request interrupted by user") {
+                    state.lastMessage = truncateMessage(text, maxLength: 80)
+                    state.lastMessageRole = type
+                    state.lastToolName = nil
+                    break
                 }
             }
         }
+    }
 
-        var foundLastUserMessage = false
-        for line in lines.reversed() {
-            guard let lineData = line.data(using: .utf8),
-                  let json = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
-                continue
-            }
+    // MARK: - Line Reading
 
-            let type = json["type"] as? String
+    private static func fileSize(atPath path: String) -> UInt64? {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: path)
+        return (attributes?[.size] as? NSNumber)?.uint64Value
+    }
 
-            if lastMessage == nil {
-                if type == "user" || type == "assistant" {
-                    let isMeta = json["isMeta"] as? Bool ?? false
-                    if !isMeta, let message = json["message"] as? [String: Any] {
-                        if let msgContent = message["content"] as? String {
-                            if !msgContent.hasPrefix("<command-name>") && !msgContent.hasPrefix("<local-command") && !msgContent.hasPrefix("Caveat:") {
-                                lastMessage = msgContent
-                                lastMessageRole = type
-                            }
-                        } else if let contentArray = message["content"] as? [[String: Any]] {
-                            for block in contentArray.reversed() {
-                                let blockType = block["type"] as? String
-                                if blockType == "tool_use" {
-                                    let toolName = block["name"] as? String ?? "Tool"
-                                    let toolInput = Self.formatToolInput(block["input"] as? [String: Any], toolName: toolName)
-                                    lastMessage = toolInput
-                                    lastMessageRole = "tool"
-                                    lastToolName = toolName
-                                    break
-                                } else if blockType == "text", let text = block["text"] as? String {
-                                    if !text.hasPrefix("[Request interrupted by user") {
-                                        lastMessage = text
-                                        lastMessageRole = type
-                                        break
-                                    }
-                                }
+    /// Call `body` with each non-empty line found after `offset`, and return the offset to resume from.
+    /// Reads in chunks so that session files of several hundred MB never sit in memory as a whole.
+    /// A last line still being written is left for the next call.
+    private static func forEachLine(
+        inFile path: String,
+        from offset: UInt64,
+        _ body: (UnsafeRawBufferPointer) -> Void
+    ) -> UInt64 {
+        guard let fileHandle = FileHandle(forReadingAtPath: path) else { return offset }
+        defer { try? fileHandle.close() }
+        guard (try? fileHandle.seek(toOffset: offset)) != nil else { return offset }
+
+        let newline: Int32 = 0x0A
+        var nextOffset = offset
+        var pending = Data()
+        var reachedEnd = false
+
+        while !reachedEnd {
+            autoreleasepool {
+                guard let chunk = try? fileHandle.read(upToCount: 4 << 20), !chunk.isEmpty else {
+                    reachedEnd = true
+                    return
+                }
+
+                var searchStart = pending.count  // No newline before this point
+                var lineStart = 0
+                pending.append(chunk)
+
+                pending.withUnsafeBytes { buffer in
+                    guard let base = buffer.baseAddress else { return }
+                    while let match = memchr(base + searchStart, newline, buffer.count - searchStart) {
+                        let lineEnd = UnsafeRawPointer(match) - base
+                        if lineEnd > lineStart {
+                            autoreleasepool {
+                                body(UnsafeRawBufferPointer(rebasing: buffer[lineStart..<lineEnd]))
                             }
                         }
+                        lineStart = lineEnd + 1
+                        searchStart = lineStart
                     }
                 }
-            }
 
-            if !foundLastUserMessage && type == "user" {
-                let isMeta = json["isMeta"] as? Bool ?? false
-                if !isMeta, let message = json["message"] as? [String: Any] {
-                    if let msgContent = message["content"] as? String {
-                        if !msgContent.hasPrefix("<command-name>") && !msgContent.hasPrefix("<local-command") && !msgContent.hasPrefix("Caveat:") {
-                            if let timestampStr = json["timestamp"] as? String {
-                                lastUserMessageDate = formatter.date(from: timestampStr)
-                            }
-                            foundLastUserMessage = true
-                        }
-                    }
-                }
-            }
-
-            if summary == nil, type == "summary", let summaryText = json["summary"] as? String {
-                summary = summaryText
-            }
-
-            if summary != nil && lastMessage != nil && foundLastUserMessage {
-                break
+                pending = Data(pending.dropFirst(lineStart))
+                nextOffset += UInt64(lineStart)
             }
         }
 
-        return ConversationInfo(
-            summary: summary,
-            lastMessage: Self.truncateMessage(lastMessage, maxLength: 80),
-            lastMessageRole: lastMessageRole,
-            lastToolName: lastToolName,
-            firstUserMessage: firstUserMessage,
-            lastUserMessageDate: lastUserMessageDate
-        )
+        // Accept an unterminated last line only if it is already a complete JSON object
+        pending.withUnsafeBytes { buffer in
+            guard !buffer.isEmpty, jsonObject(from: buffer) != nil else { return }
+            body(buffer)
+            nextOffset += UInt64(buffer.count)
+        }
+
+        return nextOffset
+    }
+
+    private static func jsonObject(from line: UnsafeRawBufferPointer) -> [String: Any]? {
+        guard let base = line.baseAddress else { return nil }
+        let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: line.count, deallocator: .none)
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    private static func contains(_ line: UnsafeRawBufferPointer, _ needle: StaticString) -> Bool {
+        memmem(line.baseAddress, line.count, needle.utf8Start, needle.utf8CodeUnitCount) != nil
     }
 
     /// Format tool input for display in instance list
@@ -283,6 +318,8 @@ actor ConversationParser {
         let completedToolIds: Set<String>
         let toolResults: [String: ToolResult]
         let structuredResults: [String: ToolResultData]
+        /// True if tool results were read, even when no new message came with them
+        let hasNewToolResults: Bool
         let clearDetected: Bool
     }
 
@@ -297,12 +334,13 @@ actor ConversationParser {
                 completedToolIds: [],
                 toolResults: [:],
                 structuredResults: [:],
+                hasNewToolResults: false,
                 clearDetected: false
             )
         }
 
         var state = incrementalState[sessionId] ?? IncrementalParseState()
-        let newMessages = parseNewLines(filePath: sessionFile, state: &state)
+        let (newMessages, hasNewToolResults) = parseNewLines(filePath: sessionFile, state: &state)
         let clearDetected = state.clearPending
         if clearDetected {
             state.clearPending = false
@@ -315,22 +353,19 @@ actor ConversationParser {
             completedToolIds: state.completedToolIds,
             toolResults: state.toolResults,
             structuredResults: state.structuredResults,
+            hasNewToolResults: hasNewToolResults,
             clearDetected: clearDetected
         )
     }
 
     /// Parse only new lines since last read (incremental)
-    private func parseNewLines(filePath: String, state: inout IncrementalParseState) -> [ChatMessage] {
-        guard let fileHandle = FileHandle(forReadingAtPath: filePath) else {
-            return []
-        }
-        defer { try? fileHandle.close() }
-
-        let fileSize: UInt64
-        do {
-            fileSize = try fileHandle.seekToEnd()
-        } catch {
-            return []
+    /// Returns only what was added: nothing when the file has not changed
+    private func parseNewLines(
+        filePath: String,
+        state: inout IncrementalParseState
+    ) -> (newMessages: [ChatMessage], hasNewToolResults: Bool) {
+        guard let fileSize = Self.fileSize(atPath: filePath) else {
+            return ([], false)
         }
 
         if fileSize < state.lastFileOffset {
@@ -338,27 +373,16 @@ actor ConversationParser {
         }
 
         if fileSize == state.lastFileOffset {
-            return state.messages
-        }
-
-        do {
-            try fileHandle.seek(toOffset: state.lastFileOffset)
-        } catch {
-            return state.messages
-        }
-
-        guard let newData = try? fileHandle.readToEnd(),
-              let newContent = String(data: newData, encoding: .utf8) else {
-            return state.messages
+            return ([], false)
         }
 
         state.clearPending = false
         let isIncrementalRead = state.lastFileOffset > 0
-        let lines = newContent.components(separatedBy: "\n")
         var newMessages: [ChatMessage] = []
+        var hasNewToolResults = false
 
-        for line in lines where !line.isEmpty {
-            if line.contains("<command-name>/clear</command-name>") {
+        let nextOffset = Self.forEachLine(inFile: filePath, from: state.lastFileOffset) { line in
+            if Self.contains(line, "<command-name>/clear</command-name>") {
                 state.messages = []
                 state.seenToolIds = []
                 state.toolIdToName = [:]
@@ -371,12 +395,11 @@ actor ConversationParser {
                     state.lastClearOffset = state.lastFileOffset
                     Self.logger.debug("/clear detected (new), will notify UI")
                 }
-                continue
+                return
             }
 
-            if line.contains("\"tool_result\"") {
-                if let lineData = line.data(using: .utf8),
-                   let json = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+            if Self.contains(line, "\"tool_result\"") {
+                if let json = Self.jsonObject(from: line),
                    let messageDict = json["message"] as? [String: Any],
                    let contentArray = messageDict["content"] as? [[String: Any]] {
                     let toolUseResult = json["toolUseResult"] as? [String: Any]
@@ -388,6 +411,7 @@ actor ConversationParser {
                         if block["type"] as? String == "tool_result",
                            let toolUseId = block["tool_use_id"] as? String {
                             state.completedToolIds.insert(toolUseId)
+                            hasNewToolResults = true
 
                             let content = block["content"] as? String
                             let isError = block["is_error"] as? Bool ?? false
@@ -412,9 +436,8 @@ actor ConversationParser {
                         }
                     }
                 }
-            } else if line.contains("\"type\":\"user\"") || line.contains("\"type\":\"assistant\"") {
-                if let lineData = line.data(using: .utf8),
-                   let json = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+            } else if Self.contains(line, "\"type\":\"user\"") || Self.contains(line, "\"type\":\"assistant\"") {
+                if let json = Self.jsonObject(from: line),
                    let message = parseMessageLine(json, seenToolIds: &state.seenToolIds, toolIdToName: &state.toolIdToName) {
                     newMessages.append(message)
                     state.messages.append(message)
@@ -422,8 +445,8 @@ actor ConversationParser {
             }
         }
 
-        state.lastFileOffset = fileSize
-        return newMessages
+        state.lastFileOffset = nextOffset
+        return (newMessages, hasNewToolResults)
     }
 
     /// Get set of completed tool IDs for a session
@@ -441,7 +464,7 @@ actor ConversationParser {
         return incrementalState[sessionId]?.structuredResults ?? [:]
     }
 
-    /// Reset incremental state for a session (call when reloading)
+    /// Reset incremental state for a session, so that the next parse returns its whole history again
     func resetState(for sessionId: String) {
         incrementalState.removeValue(forKey: sessionId)
     }
