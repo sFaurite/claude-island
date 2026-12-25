@@ -192,7 +192,8 @@ struct NotchView: View {
                         set: { viewModel.wingsExpandedHeight = $0 }
                     )
                 )
-                .transition(.opacity.animation(.easeOut(duration: 0.12)))
+                // Mode manuel : le raccourci affiche et masque les ailes sans fondu
+                .transition(effectiveWingsMode == .manual ? .identity : .opacity.animation(.easeOut(duration: 0.12)))
             }
 
             // Outer container does NOT receive hits - only the notch content does

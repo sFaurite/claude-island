@@ -10,14 +10,14 @@
 import Foundation
 import os.log
 
-struct HeatmapEntry: Sendable {
+nonisolated struct HeatmapEntry: Sendable {
     let date: Date
     let messageCount: Int
     let tokenCount: Int
     let costEUR: Double
 }
 
-struct DayHistoryEntry: Sendable {
+nonisolated struct DayHistoryEntry: Sendable {
     let date: String      // "yyyy-MM-dd"
     let messages: Int
     let sessions: Int
@@ -28,7 +28,7 @@ struct DayHistoryEntry: Sendable {
 
 /// Coût moyen par jour ouvré actif sur une période glissante — « conso moyenne »
 /// servant à projeter un coût annuel par ETP.
-struct WorkdayCostAverage: Sendable {
+nonisolated struct WorkdayCostAverage: Sendable {
     let label: String         // "Total", "90 j", "30 j"
     let perWorkdayEUR: Double
     let workdays: Int         // jours lun–ven avec activité dans la période
@@ -45,7 +45,7 @@ struct WorkdayCostAverage: Sendable {
 /// Un point du graphe de tendance : moyennes €/jour ouvré actif sur les
 /// fenêtres se terminant au jour `date` (UTC). nil tant que la fenêtre n'est
 /// pas couverte par l'historique (une moyenne 90 j sur 40 jours tromperait).
-struct WorkdayCostPoint: Sendable {
+nonisolated struct WorkdayCostPoint: Sendable {
     let date: Date
     let totalEUR: Double?
     let d90EUR: Double?
@@ -54,13 +54,13 @@ struct WorkdayCostPoint: Sendable {
 
 /// Coût réel d'un mois calendaire (UTC). Le mois en cours porte une projection
 /// de fin de mois au prorata du temps écoulé.
-struct MonthCost: Sendable {
+nonisolated struct MonthCost: Sendable {
     let month: Date           // 1er du mois, 00:00 UTC
     let costEUR: Double
     let projectedEUR: Double? // mois en cours uniquement
 }
 
-struct DailyStats: Sendable {
+nonisolated struct DailyStats: Sendable {
     let messageCount: Int
     let sessionCount: Int
     let toolCallCount: Int
@@ -107,12 +107,15 @@ struct DailyStats: Sendable {
 }
 
 /// Statistiques tous comptes et par compte.
-struct StatsSet: Sendable {
+nonisolated struct StatsSet: Sendable {
     let all: DailyStats?
     let byAccount: [String: DailyStats]
 }
 
-struct StatsReader: Sendable {
+/// `nonisolated` est indispensable : le projet isole tout sur le fil principal par défaut,
+/// et `Task.detached { StatsReader.readAll() }` y revenait. À chaque affichage des ailes,
+/// la lecture bloquait l'interface (~1,8 s mesurées le 25/12/2026).
+nonisolated struct StatsReader: Sendable {
     private static let logger = Logger(subsystem: "com.claudeisland", category: "StatsReader")
     private static let dateFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -347,7 +350,7 @@ struct StatsReader: Sendable {
     }
 }
 
-extension StatsReader {
+nonisolated extension StatsReader {
     /// Moyennes par jour ouvré actif : tout l'historique, 90 et 30 derniers jours.
     /// Tout le coût de la période (week-ends compris) est réparti sur les seuls
     /// jours lun–ven avec activité : le week-end est du travail « en plus », et
@@ -448,7 +451,7 @@ extension StatsReader {
 
 // MARK: - Codable Models
 
-private struct StatsCache: Codable {
+private nonisolated struct StatsCache: Codable {
     let dailyActivity: [DailyActivityEntry]
     let dailyModelTokens: [DailyModelTokenEntry]
     let modelUsage: [String: ModelUsageEntry]
@@ -459,21 +462,21 @@ private struct StatsCache: Codable {
     let byAccount: [String: StatsCache]?
 }
 
-private struct DailyActivityEntry: Codable {
+private nonisolated struct DailyActivityEntry: Codable {
     let date: String
     let messageCount: Int
     let sessionCount: Int
     let toolCallCount: Int
 }
 
-private struct DailyModelTokenEntry: Codable {
+private nonisolated struct DailyModelTokenEntry: Codable {
     let date: String
     let tokensByModel: [String: Int]
     let costUSD: Double?          // absent avant le cache v3
     let costByModel: [String: Double]?  // absent avant l'ajout du détail par modèle
 }
 
-private struct ModelUsageEntry: Codable {
+private nonisolated struct ModelUsageEntry: Codable {
     let inputTokens: Int
     let outputTokens: Int
     let cacheCreationInputTokens: Int?

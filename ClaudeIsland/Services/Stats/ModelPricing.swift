@@ -53,15 +53,8 @@ nonisolated struct ModelPricing: Codable, Sendable {
         models.first(where: { model.contains($0.match) })
     }
 
-    /// Coût USD d'un usage dédupliqué. Fast mode : tarif ×2 sur toutes les catégories.
-    func costUSD(model: String, input: Int, write5m: Int, write1h: Int,
-                 read: Int, output: Int, webSearches: Int, fast: Bool) -> Double {
-        guard let p = price(for: model) else { return 0 }
-        return costUSD(price: p, input: input, write5m: write5m, write1h: write1h,
-                       read: read, output: output, webSearches: webSearches, fast: fast)
-    }
-
-    /// Même calcul, tarif déjà trouvé (calculs répétés sur de nombreux usages).
+    /// Coût USD d'un usage dédupliqué, au tarif `p` de son modèle (cf. `price(for:)`, à chercher
+    /// une fois par modèle). Fast mode : tarif ×2 sur toutes les catégories.
     func costUSD(price p: ModelPrice, input: Int, write5m: Int, write1h: Int,
                  read: Int, output: Int, webSearches: Int, fast: Bool) -> Double {
         let tokens = Double(input) * p.input + Double(write5m) * p.write5m

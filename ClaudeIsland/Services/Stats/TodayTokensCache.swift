@@ -53,9 +53,10 @@ nonisolated final class TodayTokensCache: @unchecked Sendable {
         var accountUuid: String?
 
         var tokens: Int { input + write5m + write1h + output }
-        func costUSD(_ pricing: ModelPricing) -> Double {
-            pricing.costUSD(model: model, input: input, write5m: write5m, write1h: write1h,
-                            read: read, output: output, webSearches: webSearches, fast: fast)
+        func costUSD(_ pricing: ModelPricing, price: ModelPrice?) -> Double {
+            guard let price else { return 0 }
+            return pricing.costUSD(price: price, input: input, write5m: write5m, write1h: write1h,
+                                   read: read, output: output, webSearches: webSearches, fast: fast)
         }
     }
 
@@ -254,8 +255,11 @@ nonisolated final class TodayTokensCache: @unchecked Sendable {
                 }
             }
         }
+        // Tarif cherché une fois par modèle, et non par appel (des milliers par jour)
+        let prices = Dictionary(uniqueKeysWithValues: Set(merged.values.map(\.model)).map { ($0, pricing.price(for: $0)) })
+        func costUSD(_ u: Usage) -> Double { u.costUSD(pricing, price: prices[u.model] ?? nil) }
         let total = merged.values.reduce(0) { $0 + $1.tokens }
-        let cost = merged.values.reduce(0) { $0 + $1.costUSD(pricing) }
+        let cost = merged.values.reduce(0) { $0 + costUSD($1) }
         // Ventilation par compte. Un sous-agent (pas de ligne session-owner) prend le
         // compte de sa session parente <dossier>/<session>.jsonl.
         var parentOwner: [String: String] = [:]
@@ -273,7 +277,7 @@ nonisolated final class TodayTokensCache: @unchecked Sendable {
                 guard let m = merged[key] else { continue }
                 let uuid = u.accountUuid ?? parentOwner[path] ?? ""
                 byAccount[uuid, default: AccountToday()].tokens += m.tokens
-                byAccount[uuid, default: AccountToday()].costUSD += m.costUSD(pricing)
+                byAccount[uuid, default: AccountToday()].costUSD += costUSD(m)
             }
         }
 
