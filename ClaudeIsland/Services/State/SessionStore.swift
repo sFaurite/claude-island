@@ -128,8 +128,7 @@ actor SessionStore {
 
         session.pid = event.pid
         if let pid = event.pid {
-            let tree = ProcessTreeBuilder.shared.buildTree()
-            session.isInTmux = ProcessTreeBuilder.shared.isInTmux(pid: pid, tree: tree)
+            session.isInTmux = ProcessTreeBuilder.shared.isInTmux(pid: pid)
         }
         if let tty = event.tty {
             session.tty = tty.replacingOccurrences(of: "/dev/", with: "")

@@ -132,7 +132,7 @@ nonisolated final class TodayTokensCache: @unchecked Sendable {
     private struct FileState {
         var size: UInt64
         var mtime: Date
-        /// Octets déjà parsés (toujours juste après un « \n »)
+        /// Octets déjà parsés (toujours en fin de ligne)
         var parsedOffset: UInt64
         /// Blocs usage du jour trouvés dans ce fichier, par clé de dédup
         var usage: [String: Usage]
@@ -166,7 +166,40 @@ nonisolated final class TodayTokensCache: @unchecked Sendable {
     private static let isoFormatterNoFraction = ISO8601DateFormatter()
 
     private static func parseISO(_ s: String) -> Date? {
-        isoFormatter.date(from: s) ?? isoFormatterNoFraction.date(from: s)
+        parseFixedISO(s) ?? isoFormatter.date(from: s) ?? isoFormatterNoFraction.date(from: s)
+    }
+
+    /// Lecture directe de « 2026-12-25T10:20:30.123Z », seul format écrit par Claude Code :
+    /// ISO8601DateFormatter prenait les deux tiers du temps de lecture. nil pour toute autre forme.
+    private static func parseFixedISO(_ s: String) -> Date? {
+        let b = Array(s.utf8)
+        guard b.count == 24, b[4] == 0x2D, b[7] == 0x2D, b[10] == 0x54,
+              b[13] == 0x3A, b[16] == 0x3A, b[19] == 0x2E, b[23] == 0x5A else { return nil }
+        func number(_ range: Range<Int>) -> Int? {
+            var value = 0
+            for i in range {
+                guard b[i] >= 0x30, b[i] <= 0x39 else { return nil }
+                value = value * 10 + Int(b[i] - 0x30)
+            }
+            return value
+        }
+        guard let year = number(0..<4), let month = number(5..<7), let day = number(8..<10),
+              let hour = number(11..<13), let minute = number(14..<16), let second = number(17..<19),
+              let ms = number(20..<23),
+              year >= 1970, (1...12).contains(month), (1...28).contains(day) || isValidDay(day, month, year),
+              hour < 24, minute < 60, second < 60 else { return nil }
+        // Jours depuis le 01/01/1970, années comptées à partir de mars (calendrier grégorien)
+        let y = month > 2 ? year : year - 1
+        let dayOfYear = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1
+        let days = 365 * y + y / 4 - y / 100 + y / 400 + dayOfYear - 719_468
+        let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second
+        return Date(timeIntervalSince1970: Double(seconds) + Double(ms) / 1000)
+    }
+
+    private static func isValidDay(_ day: Int, _ month: Int, _ year: Int) -> Bool {
+        let isLeap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        let lengths = [31, isLeap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+        return (1...lengths[month - 1]).contains(day)
     }
 
     private static let utcDateFormatter: DateFormatter = {
@@ -422,49 +455,32 @@ nonisolated final class TodayTokensCache: @unchecked Sendable {
     /// Renvoie les appels du jour nouveaux pour ce fichier (ou dont la sortie a augmenté).
     private static func parseTail(path: String, from state: inout FileState, todayPrefix: String) -> [ParsedCall] {
         var calls: [ParsedCall] = []
-        guard let handle = FileHandle(forReadingAtPath: path) else { return calls }
-        defer { try? handle.close() }
-        guard (try? handle.seek(toOffset: state.parsedOffset)) != nil,
-              let data = try? handle.readToEnd(), !data.isEmpty else { return calls }
-
-        // Ne traiter que jusqu'au dernier « \n » : la dernière ligne peut être en cours d'écriture.
-        guard let lastNewline = data.lastIndex(of: 0x0A) else { return calls }
-        let complete = data[data.startIndex...lastNewline]
-        state.parsedOffset += UInt64(complete.count)
-
-        let needleAssistant = "\"assistant\"".utf8, needleUsage = "\"usage\"".utf8
-        let needleOwner = "\"session-owner\"".utf8
-        var lineStart = complete.startIndex
-        while lineStart < complete.endIndex {
-            let lineEnd = complete[lineStart...].firstIndex(of: 0x0A) ?? complete.endIndex
-            let line = complete[lineStart..<lineEnd]
-            lineStart = lineEnd + 1
-            guard !line.isEmpty else { continue }
-            if contains(line, needleOwner),
-               let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+        state.parsedOffset = JSONLReader.forEachLine(inFile: path, from: state.parsedOffset) { line in
+            if JSONLReader.contains(line, "\"session-owner\""),
+               let obj = JSONLReader.jsonObject(from: line),
                obj["type"] as? String == "session-owner" {
                 state.owner = obj["accountUuid"] as? String
-                continue
+                return
             }
-            guard contains(line, needleAssistant), contains(line, needleUsage) else {
+            guard JSONLReader.contains(line, "\"assistant\""), JSONLReader.contains(line, "\"usage\"") else {
                 // Requête (prompt, résultat d'outil, api-request) : début de l'appel suivant.
                 // Les lignes attachment/progress, écrites après la requête, ne comptent pas.
                 switch firstType(line) {
                 case "user", "api-request":
                     if let ts = topLevelTimestamp(line) { state.lastTimestamp = ts }
-                    if state.cwd == nil { state.cwd = stringValue(line, key: "cwd") }
+                    if state.cwd == nil { state.cwd = JSONLReader.stringValue(in: line, after: "\"cwd\":\"") }
                 case "ai-title":
-                    if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                    if let obj = JSONLReader.jsonObject(from: line),
                        let title = obj["aiTitle"] as? String, !title.isEmpty {
                         state.title = title
                     }
                 default:
                     break
                 }
-                continue
+                return
             }
 
-            guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+            guard let obj = JSONLReader.jsonObject(from: line),
                   obj["type"] as? String == "assistant",
                   let timestamp = obj["timestamp"] as? String,
                   timestamp.hasPrefix(todayPrefix),
@@ -474,7 +490,7 @@ nonisolated final class TodayTokensCache: @unchecked Sendable {
                 if ["user", "api-request"].contains(firstType(line)), let ts = topLevelTimestamp(line) {
                     state.lastTimestamp = ts
                 }
-                continue
+                return
             }
             let end = parseISO(timestamp)
             let callStart = state.lastTimestamp
@@ -521,80 +537,14 @@ nonisolated final class TodayTokensCache: @unchecked Sendable {
 
     /// Type de la ligne = valeur de la première clé "type" (pour user, api-request,
     /// ai-title, c'est celle du niveau supérieur — vérifié sur les transcriptions 2.1.x).
-    private static func firstType(_ line: Data.SubSequence) -> String? {
-        stringValue(line, key: "type", maxLength: 32)
-    }
-
-    /// Valeur de la première occurrence de "key":"…" (sans échappement), sans décoder le JSON.
-    private static func stringValue(_ line: Data.SubSequence, key: String, maxLength: Int = 1024) -> String? {
-        let needle = Array("\"\(key)\":\"".utf8)
-        return line.withUnsafeBytes { buf -> String? in
-            let bytes = buf.bindMemory(to: UInt8.self)
-            guard bytes.count > needle.count else { return nil }
-            var i = 0
-            while i <= bytes.count - needle.count {
-                if bytes[i] == needle[0] {
-                    var j = 1
-                    while j < needle.count && bytes[i + j] == needle[j] { j += 1 }
-                    if j == needle.count {
-                        let from = i + needle.count
-                        var to = from
-                        while to < bytes.count && bytes[to] != 0x22 && bytes[to] != 0x5C && to - from < maxLength { to += 1 }
-                        guard to < bytes.count, bytes[to] == 0x22 else { return nil }
-                        return String(decoding: UnsafeBufferPointer(rebasing: bytes[from..<to]), as: UTF8.self)
-                    }
-                }
-                i += 1
-            }
-            return nil
-        }
+    private static func firstType(_ line: UnsafeRawBufferPointer) -> String? {
+        JSONLReader.stringValue(in: line, after: "\"type\":\"", maxLength: 32)
     }
 
     /// Horodatage de premier niveau d'une ligne, sans décoder le JSON : première
     /// occurrence de "timestamp":"…" (les JSON imbriqués dans du texte sont échappés).
-    private static func topLevelTimestamp(_ line: Data.SubSequence) -> Date? {
-        let needle = Array("\"timestamp\":\"".utf8)
-        return line.withUnsafeBytes { buf -> Date? in
-            let bytes = buf.bindMemory(to: UInt8.self)
-            guard bytes.count >= needle.count + 20 else { return nil }
-            var i = 0
-            let last = bytes.count - needle.count
-            while i <= last {
-                if bytes[i] == needle[0] {
-                    var j = 1
-                    while j < needle.count && bytes[i + j] == needle[j] { j += 1 }
-                    if j == needle.count {
-                        let from = i + needle.count
-                        var to = from
-                        while to < bytes.count && bytes[to] != 0x22 && to - from < 40 { to += 1 }
-                        guard to < bytes.count, bytes[to] == 0x22 else { return nil }
-                        let s = String(decoding: UnsafeBufferPointer(rebasing: bytes[from..<to]), as: UTF8.self)
-                        return parseISO(s)
-                    }
-                }
-                i += 1
-            }
-            return nil
-        }
-    }
-
-    private static func contains(_ line: Data.SubSequence, _ needle: String.UTF8View) -> Bool {
-        let n = Array(needle)
-        guard n.count <= line.count else { return false }
-        return line.withUnsafeBytes { buf -> Bool in
-            let bytes = buf.bindMemory(to: UInt8.self)
-            var i = 0
-            let last = bytes.count - n.count
-            while i <= last {
-                if bytes[i] == n[0] {
-                    var j = 1
-                    while j < n.count && bytes[i + j] == n[j] { j += 1 }
-                    if j == n.count { return true }
-                }
-                i += 1
-            }
-            return false
-        }
+    private static func topLevelTimestamp(_ line: UnsafeRawBufferPointer) -> Date? {
+        JSONLReader.stringValue(in: line, after: "\"timestamp\":\"", maxLength: 40).flatMap(parseISO)
     }
 
     // MARK: - FSEvents

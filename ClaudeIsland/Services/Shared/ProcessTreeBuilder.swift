@@ -54,6 +54,29 @@ struct ProcessTreeBuilder: Sendable {
         return tree
     }
 
+    /// Check if a process has tmux in its parent chain, asking the kernel for each parent in turn.
+    /// Cheap enough to run on every hook event, unlike `buildTree()` which launches `ps`.
+    nonisolated func isInTmux(pid: Int) -> Bool {
+        var current = pid
+        var depth = 0
+
+        while current > 1 && depth < 20 {
+            var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, Int32(truncatingIfNeeded: current)]
+            var info = kinfo_proc()
+            var size = MemoryLayout<kinfo_proc>.stride
+            guard sysctl(&mib, u_int(mib.count), &info, &size, nil, 0) == 0, size > 0 else { break }
+
+            let command = withUnsafeBytes(of: info.kp_proc.p_comm) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            if command.lowercased().contains("tmux") {
+                return true
+            }
+            current = Int(info.kp_eproc.e_ppid)
+            depth += 1
+        }
+
+        return false
+    }
+
     /// Check if a process has tmux in its parent chain
     nonisolated func isInTmux(pid: Int, tree: [Int: ProcessInfo]) -> Bool {
         var current = pid

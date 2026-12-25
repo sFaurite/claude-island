@@ -105,8 +105,8 @@ actor ConversationParser {
             let formatter = ISO8601DateFormatter()
             formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
 
-            state.lastFileOffset = Self.forEachLine(inFile: sessionFile, from: state.lastFileOffset) { line in
-                guard let json = Self.jsonObject(from: line) else { return }
+            state.lastFileOffset = JSONLReader.forEachLine(inFile: sessionFile, from: state.lastFileOffset) { line in
+                guard let json = JSONLReader.jsonObject(from: line) else { return }
                 Self.updateInfo(&state, with: json, formatter: formatter)
             }
             infoState[sessionFile] = state
@@ -166,78 +166,9 @@ actor ConversationParser {
         }
     }
 
-    // MARK: - Line Reading
-
     private static func fileSize(atPath path: String) -> UInt64? {
         let attributes = try? FileManager.default.attributesOfItem(atPath: path)
         return (attributes?[.size] as? NSNumber)?.uint64Value
-    }
-
-    /// Call `body` with each non-empty line found after `offset`, and return the offset to resume from.
-    /// Reads in chunks so that session files of several hundred MB never sit in memory as a whole.
-    /// A last line still being written is left for the next call.
-    private static func forEachLine(
-        inFile path: String,
-        from offset: UInt64,
-        _ body: (UnsafeRawBufferPointer) -> Void
-    ) -> UInt64 {
-        guard let fileHandle = FileHandle(forReadingAtPath: path) else { return offset }
-        defer { try? fileHandle.close() }
-        guard (try? fileHandle.seek(toOffset: offset)) != nil else { return offset }
-
-        let newline: Int32 = 0x0A
-        var nextOffset = offset
-        var pending = Data()
-        var reachedEnd = false
-
-        while !reachedEnd {
-            autoreleasepool {
-                guard let chunk = try? fileHandle.read(upToCount: 4 << 20), !chunk.isEmpty else {
-                    reachedEnd = true
-                    return
-                }
-
-                var searchStart = pending.count  // No newline before this point
-                var lineStart = 0
-                pending.append(chunk)
-
-                pending.withUnsafeBytes { buffer in
-                    guard let base = buffer.baseAddress else { return }
-                    while let match = memchr(base + searchStart, newline, buffer.count - searchStart) {
-                        let lineEnd = UnsafeRawPointer(match) - base
-                        if lineEnd > lineStart {
-                            autoreleasepool {
-                                body(UnsafeRawBufferPointer(rebasing: buffer[lineStart..<lineEnd]))
-                            }
-                        }
-                        lineStart = lineEnd + 1
-                        searchStart = lineStart
-                    }
-                }
-
-                pending = Data(pending.dropFirst(lineStart))
-                nextOffset += UInt64(lineStart)
-            }
-        }
-
-        // Accept an unterminated last line only if it is already a complete JSON object
-        pending.withUnsafeBytes { buffer in
-            guard !buffer.isEmpty, jsonObject(from: buffer) != nil else { return }
-            body(buffer)
-            nextOffset += UInt64(buffer.count)
-        }
-
-        return nextOffset
-    }
-
-    private static func jsonObject(from line: UnsafeRawBufferPointer) -> [String: Any]? {
-        guard let base = line.baseAddress else { return nil }
-        let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: line.count, deallocator: .none)
-        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    }
-
-    private static func contains(_ line: UnsafeRawBufferPointer, _ needle: StaticString) -> Bool {
-        memmem(line.baseAddress, line.count, needle.utf8Start, needle.utf8CodeUnitCount) != nil
     }
 
     /// Format tool input for display in instance list
@@ -381,8 +312,8 @@ actor ConversationParser {
         var newMessages: [ChatMessage] = []
         var hasNewToolResults = false
 
-        let nextOffset = Self.forEachLine(inFile: filePath, from: state.lastFileOffset) { line in
-            if Self.contains(line, "<command-name>/clear</command-name>") {
+        let nextOffset = JSONLReader.forEachLine(inFile: filePath, from: state.lastFileOffset) { line in
+            if JSONLReader.contains(line, "<command-name>/clear</command-name>") {
                 state.messages = []
                 state.seenToolIds = []
                 state.toolIdToName = [:]
@@ -398,8 +329,8 @@ actor ConversationParser {
                 return
             }
 
-            if Self.contains(line, "\"tool_result\"") {
-                if let json = Self.jsonObject(from: line),
+            if JSONLReader.contains(line, "\"tool_result\"") {
+                if let json = JSONLReader.jsonObject(from: line),
                    let messageDict = json["message"] as? [String: Any],
                    let contentArray = messageDict["content"] as? [[String: Any]] {
                     let toolUseResult = json["toolUseResult"] as? [String: Any]
@@ -436,8 +367,8 @@ actor ConversationParser {
                         }
                     }
                 }
-            } else if Self.contains(line, "\"type\":\"user\"") || Self.contains(line, "\"type\":\"assistant\"") {
-                if let json = Self.jsonObject(from: line),
+            } else if JSONLReader.contains(line, "\"type\":\"user\"") || JSONLReader.contains(line, "\"type\":\"assistant\"") {
+                if let json = JSONLReader.jsonObject(from: line),
                    let message = parseMessageLine(json, seenToolIds: &state.seenToolIds, toolIdToName: &state.toolIdToName) {
                     newMessages.append(message)
                     state.messages.append(message)
