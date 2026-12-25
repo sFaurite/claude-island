@@ -175,7 +175,10 @@ function usageCost(model, usage, outputTokens, outputOnly, day) {
 // du compte connecté ; tout ce qui suit dans le fichier lui est attribué (une
 // session reprise sur l'autre compte change donc de compte en cours de route).
 // Les sous-agents n'ont pas ces lignes : ils héritent du compte de leur session
-// parente au moment de leur premier message. Sans ligne session-owner (vieux
+// parente au moment de leur premier message. Une session dupliquée (reprise sous
+// l'autre compte, par exemple) recopie l'historique de l'originale : ces lignes,
+// marquées `forkedFrom`, restent au compte de la session d'origine. Le compteur du
+// jour de l'app (TodayTokensCache.swift) suit la même règle. Sans ligne session-owner (vieux
 // transcripts, miroir VM, Desktop, snapshot VM) : premier compte de la liste.
 // Un seul compte déclaré (ou pas de fichier) → pas de champ byAccount.
 const ACCOUNTS_FILE = join(homedir(), '.config', 'claude-comptes', 'comptes.json');
@@ -255,6 +258,7 @@ function slimEntry(e) {
     type: e.type, timestamp: e.timestamp, sessionId: e.sessionId,
     isSidechain: e.isSidechain, timeSavedMs: e.timeSavedMs, message,
     accountUuid: e.type === 'session-owner' ? e.accountUuid : undefined,
+    copiedFrom: e.forkedFrom?.sessionId,
   };
 }
 
@@ -352,6 +356,66 @@ function computeStats(files) {
   const isSub = f => f.includes('/subagents/');
   files = [...files.filter(f => !isSub(f)), ...files.filter(isSub)];
 
+  // Lignes recopiées d'une autre session : comptées après toutes les autres, donc
+  // seulement si l'originale a disparu.
+  const copiedMessages = [];
+
+  // Tokens et coût d'un message assistant (dédupliqués).
+  const countUsage = (msg, account, sessionId, otherSource) => {
+    if (msg.type !== 'assistant') return;
+    const usage = msg.message?.usage;
+    const model = msg.message?.model;
+    if (!usage || !model) return;
+    const msgDate = new Date(msg.timestamp);
+    if (isNaN(msgDate.getTime())) return;
+
+    const mid = msg.message?.id;
+    const key = mid ? `msg:${mid}` : `${msg.sessionId || sessionId}|${msg.timestamp}`;
+    const out = usage.output_tokens || 0;
+    const prevOut = seenUsage.get(key);
+    // Doublon strict ou état antérieur du streaming → rien de neuf à compter.
+    if (prevOut !== undefined && out <= prevOut) return;
+
+    // 1re rencontre : compter input + cache une fois, et l'output vu.
+    // Lignes suivantes (output plus grand) : n'ajouter que le delta d'output.
+    const firstSeen = prevOut === undefined;
+    const addedInput = firstSeen ? (usage.input_tokens || 0) : 0;
+    const addedCacheCreation = firstSeen ? (usage.cache_creation_input_tokens || 0) : 0;
+    const addedOutput = firstSeen ? out : out - prevOut;
+    const addedCost = usageCost(model, usage, addedOutput, !firstSeen, msgDate.toISOString().slice(0, 10));
+    seenUsage.set(key, out);
+    const buckets = bucketsFor(account);
+    for (const b of buckets) {
+      const mu = modelUsageEntry(b.modelUsage, model);
+      if (firstSeen) {
+        mu.cacheReadInputTokens += usage.cache_read_input_tokens || 0;
+        mu.cacheCreationInputTokens += addedCacheCreation;
+        mu.webSearchRequests += usage.server_tool_use?.web_search_requests || 0;
+      }
+      mu.inputTokens += addedInput;
+      mu.outputTokens += addedOutput;
+      mu.costUSD += addedCost;
+    }
+
+    // Intensité : input + écritures de cache + output (lectures exclues).
+    const addedTotal = addedInput + addedCacheCreation + addedOutput;
+    if (addedTotal > 0) {
+      const end = msgDate.getTime();
+      const prev = msg.prevTs ? Date.parse(msg.prevTs) : NaN;
+      const start = Number.isFinite(prev) ? Math.min(end, Math.max(prev, end - PULSE_MAX_CALL_MS)) : end;
+      pulseEvents.push(start, end, addedTotal, accountIndex.get(account) ?? 0);
+    }
+    if (addedTotal > 0 || addedCost > 0) {
+      const day = msgDate.toISOString().split('T')[0];
+      for (const b of buckets) addDay(b.dailyModelTokens, day, model, addedTotal, addedCost, otherSource);
+      const prof = dayProfile.get(day) || { io: 0, cacheCreation: 0, cost: 0 };
+      prof.io += addedInput + addedOutput;
+      prof.cacheCreation += addedCacheCreation;
+      prof.cost += addedCost;
+      dayProfile.set(day, prof);
+    }
+  };
+
   for (const file of files) {
     // Sessions de la VM et de Claude Desktop : part comptée à côté (otherSourcesUSD).
     const otherSource = !file.startsWith(LOCAL_PROJECTS + '/');
@@ -395,58 +459,8 @@ function computeStats(files) {
     // Les transcripts subagents/workflows portent isSidechain=true sur
     // toutes leurs lignes ; les exclure ferait perdre leurs tokens.
     for (const msg of messages) {
-      if (msg.type !== 'assistant') continue;
-      const usage = msg.message?.usage;
-      const model = msg.message?.model;
-      if (!usage || !model) continue;
-      const msgDate = new Date(msg.timestamp);
-      if (isNaN(msgDate.getTime())) continue;
-
-      const mid = msg.message?.id;
-      const key = mid ? `msg:${mid}` : `${msg.sessionId || sessionId}|${msg.timestamp}`;
-      const out = usage.output_tokens || 0;
-      const prevOut = seenUsage.get(key);
-      // Doublon strict ou état antérieur du streaming → rien de neuf à compter.
-      if (prevOut !== undefined && out <= prevOut) continue;
-
-      // 1re rencontre : compter input + cache une fois, et l'output vu.
-      // Lignes suivantes (output plus grand) : n'ajouter que le delta d'output.
-      const firstSeen = prevOut === undefined;
-      const addedInput = firstSeen ? (usage.input_tokens || 0) : 0;
-      const addedCacheCreation = firstSeen ? (usage.cache_creation_input_tokens || 0) : 0;
-      const addedOutput = firstSeen ? out : out - prevOut;
-      const addedCost = usageCost(model, usage, addedOutput, !firstSeen, msgDate.toISOString().slice(0, 10));
-      seenUsage.set(key, out);
-      const buckets = bucketsFor(msg.account);
-      for (const b of buckets) {
-        const mu = modelUsageEntry(b.modelUsage, model);
-        if (firstSeen) {
-          mu.cacheReadInputTokens += usage.cache_read_input_tokens || 0;
-          mu.cacheCreationInputTokens += addedCacheCreation;
-          mu.webSearchRequests += usage.server_tool_use?.web_search_requests || 0;
-        }
-        mu.inputTokens += addedInput;
-        mu.outputTokens += addedOutput;
-        mu.costUSD += addedCost;
-      }
-
-      // Intensité : input + écritures de cache + output (lectures exclues).
-      const addedTotal = addedInput + addedCacheCreation + addedOutput;
-      if (addedTotal > 0) {
-        const end = msgDate.getTime();
-        const prev = msg.prevTs ? Date.parse(msg.prevTs) : NaN;
-        const start = Number.isFinite(prev) ? Math.min(end, Math.max(prev, end - PULSE_MAX_CALL_MS)) : end;
-        pulseEvents.push(start, end, addedTotal, accountIndex.get(msg.account) ?? 0);
-      }
-      if (addedTotal > 0 || addedCost > 0) {
-        const day = msgDate.toISOString().split('T')[0];
-        for (const b of buckets) addDay(b.dailyModelTokens, day, model, addedTotal, addedCost, otherSource);
-        const prof = dayProfile.get(day) || { io: 0, cacheCreation: 0, cost: 0 };
-        prof.io += addedInput + addedOutput;
-        prof.cacheCreation += addedCacheCreation;
-        prof.cost += addedCost;
-        dayProfile.set(day, prof);
-      }
+      if (!sub && msg.copiedFrom) copiedMessages.push({ msg, sessionId, otherSource });
+      else countUsage(msg, msg.account, sessionId, otherSource);
     }
 
     // ── Activité (sessions, messages, heures) : messages principaux ──
@@ -489,6 +503,11 @@ function computeStats(files) {
 
       b.hourCounts.set(firstDate.getHours(), (b.hourCounts.get(firstDate.getHours()) || 0) + 1);
     }
+  }
+
+  for (const { msg, sessionId, otherSource } of copiedMessages) {
+    const known = sessionTimeline.has(msg.copiedFrom);
+    countUsage(msg, known ? accountAt(msg.copiedFrom, msg.timestamp || '') : msg.account, sessionId, otherSource);
   }
 
   // ── Snapshot VM : tokens des sessions purgées avant l'archive locale ──
@@ -743,7 +762,10 @@ function dayTokens(m) {
 
 /// Fusionne une tranche (Σ ou un compte) avec son archive : retourne
 /// l'archive mise à jour et réécrit dailyActivity / dailyModelTokens.
-function mergeSlice(slice, archived) {
+/// `kept` = jours où l'archive l'emporte. Pour un compte, on passe ceux de la tranche Σ :
+/// le choix se fait sur le total du jour, sinon des tokens réattribués à l'autre compte
+/// resteraient aussi comptés dans l'ancien.
+function mergeSlice(slice, archived, keptInAll = null) {
   const days = new Map(Object.entries(archived || {}));
   const fresh = new Map();
   for (const a of slice.dailyActivity) fresh.set(a.date, { activity: a, modelTokens: null });
@@ -752,17 +774,24 @@ function mergeSlice(slice, archived) {
     d.modelTokens = m;
     fresh.set(m.date, d);
   }
-  let restored = 0;
-  for (const [date, d] of fresh) {
-    const old = days.get(date);
-    // Le recalcul l'emporte sauf s'il a perdu des tokens (transcripts disparus).
-    if (!old || dayTokens(d.modelTokens) >= dayTokens(old.modelTokens)) days.set(date, d);
+  const restored = [...days.keys()].filter(date => !fresh.has(date)).length;
+  const kept = new Set();
+  if (keptInAll) {
+    for (const date of [...days.keys()]) if (!keptInAll.has(date)) days.delete(date);
+    for (const [date, d] of fresh) if (!keptInAll.has(date) || !days.has(date)) days.set(date, d);
+  } else {
+    for (const date of days.keys()) if (!fresh.has(date)) kept.add(date);
+    for (const [date, d] of fresh) {
+      const old = days.get(date);
+      // Le recalcul l'emporte sauf s'il a perdu des tokens (transcripts disparus).
+      if (!old || dayTokens(d.modelTokens) >= dayTokens(old.modelTokens)) days.set(date, d);
+      else kept.add(date);
+    }
   }
-  for (const date of days.keys()) if (!fresh.has(date)) restored++;
   const sorted = [...days.entries()].sort(([x], [y]) => x.localeCompare(y));
   slice.dailyActivity = sorted.map(([, d]) => d.activity);
   slice.dailyModelTokens = sorted.filter(([, d]) => d.modelTokens).map(([, d]) => d.modelTokens);
-  return { archive: Object.fromEntries(sorted), restored };
+  return { archive: Object.fromEntries(sorted), restored, kept };
 }
 
 function mergeDailyArchive(cache) {
@@ -778,7 +807,7 @@ function mergeDailyArchive(cache) {
   const all = mergeSlice(cache, archive.all);
   const byAccount = { ...(archive.byAccount || {}) };
   for (const [id, slice] of Object.entries(cache.byAccount || {})) {
-    byAccount[id] = mergeSlice(slice, byAccount[id]).archive;
+    byAccount[id] = mergeSlice(slice, byAccount[id], all.kept).archive;
   }
   const dir = join(homedir(), '.claude-island');
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });

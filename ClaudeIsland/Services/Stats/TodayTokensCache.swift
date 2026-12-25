@@ -51,6 +51,13 @@ nonisolated final class TodayTokensCache: @unchecked Sendable {
         var fast: Bool
         /// Compte (accountUuid de la dernière ligne session-owner du fichier) ; nil = inconnu.
         var accountUuid: String?
+        /// Session qui a fait l'appel, quand le fichier ne suffit pas à le dire : ligne
+        /// recopiée d'une autre session (`forkedFrom`) ou sous-agent (`sessionId`).
+        /// Son compte à `date` prime alors sur `accountUuid`.
+        var sourceSession: String?
+        /// Ligne recopiée lors de la duplication d'une session : l'originale fait foi.
+        var isCopy: Bool
+        var date: Date?
 
         var tokens: Int { input + write5m + write1h + output }
         func costUSD(_ pricing: ModelPricing, price: ModelPrice?) -> Double {
@@ -130,6 +137,11 @@ nonisolated final class TodayTokensCache: @unchecked Sendable {
         let end: Date
     }
 
+    private struct OwnerStep {
+        let from: Date
+        let accountUuid: String
+    }
+
     private struct FileState {
         var size: UInt64
         var mtime: Date
@@ -139,16 +151,29 @@ nonisolated final class TodayTokensCache: @unchecked Sendable {
         var usage: [String: Usage]
         /// accountUuid de la dernière ligne session-owner lue (compte courant du fichier)
         var owner: String? = nil
+        /// Comptes successifs de la session, datés du premier message qui suit
+        /// chaque changement (même règle que refresh-claude-stats.mjs)
+        var ownerSteps: [OwnerStep] = []
+        var pendingOwner: String? = nil
         /// Horodatage de la dernière ligne lue (début présumé de l'appel suivant)
         var lastTimestamp: Date? = nil
         /// Dossier de travail (premier « cwd » lu) et titre de session (dernière ligne ai-title)
         var cwd: String? = nil
         var title: String? = nil
+
+        /// À appeler pour chaque message daté : fixe la date du changement de compte en attente.
+        mutating func recordOwner(at date: Date) {
+            guard let uuid = pendingOwner else { return }
+            pendingOwner = nil
+            if ownerSteps.last?.accountUuid != uuid { ownerSteps.append(OwnerStep(from: date, accountUuid: uuid)) }
+        }
     }
 
     private let lock = NSLock()
     private var dayPrefix = ""
     private var files: [String: FileState] = [:]
+    /// Comptes successifs de chaque session principale (identifiant de session)
+    private var ownersBySession: [String: [OwnerStep]] = [:]
     private var dirtyPaths: Set<String> = []
     private var needsFullWalk = true
     private var lastFullWalk: Date?
@@ -260,25 +285,19 @@ nonisolated final class TodayTokensCache: @unchecked Sendable {
         func costUSD(_ u: Usage) -> Double { u.costUSD(pricing, price: prices[u.model] ?? nil) }
         let total = merged.values.reduce(0) { $0 + $1.tokens }
         let cost = merged.values.reduce(0) { $0 + costUSD($1) }
-        // Ventilation par compte. Un sous-agent (pas de ligne session-owner) prend le
-        // compte de sa session parente <dossier>/<session>.jsonl.
-        var parentOwner: [String: String] = [:]
-        for path in files.keys where path.contains("/subagents/") {
-            if let range = path.range(of: "/subagents/") {
-                let parent = String(path[..<range.lowerBound]) + ".jsonl"
-                if let owner = files[parent]?.owner { parentOwner[path] = owner }
+        // Ventilation par compte. Un appel présent dans plusieurs fichiers revient à la
+        // session qui l'a fait ; le parcours est trié pour un résultat stable.
+        var attributed: [String: (uuid: String, isCopy: Bool)] = [:]
+        for (path, state) in files.sorted(by: { $0.key < $1.key }) {
+            for (key, u) in state.usage where attributed[key].map({ $0.isCopy && !u.isCopy }) ?? true {
+                attributed[key] = (accountUuid(of: u, path: path), u.isCopy)
             }
         }
         var byAccount: [String: AccountToday] = [:]
-        var seen = Set<String>()
-        for (path, state) in files {
-            for (key, u) in state.usage where !seen.contains(key) {
-                seen.insert(key)
-                guard let m = merged[key] else { continue }
-                let uuid = u.accountUuid ?? parentOwner[path] ?? ""
-                byAccount[uuid, default: AccountToday()].tokens += m.tokens
-                byAccount[uuid, default: AccountToday()].costUSD += costUSD(m)
-            }
+        for (key, owner) in attributed {
+            guard let m = merged[key] else { continue }
+            byAccount[owner.uuid, default: AccountToday()].tokens += m.tokens
+            byAccount[owner.uuid, default: AccountToday()].costUSD += costUSD(m)
         }
 
         let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
@@ -316,6 +335,21 @@ nonisolated final class TodayTokensCache: @unchecked Sendable {
 
     // MARK: - Étapes communes (verrou tenu)
 
+    /// Session principale d'un fichier : la sienne, ou celle du dossier d'un sous-agent.
+    private static func mainSession(of path: String) -> String {
+        let main = path.range(of: "/subagents/").map { String(path[..<$0.lowerBound]) } ?? path
+        return ((main as NSString).lastPathComponent as NSString).deletingPathExtension
+    }
+
+    /// Compte d'un appel, "" = inconnu.
+    private func accountUuid(of u: Usage, path: String) -> String {
+        if let steps = u.sourceSession.flatMap({ ownersBySession[$0] }), let first = steps.first {
+            let step = u.date.flatMap { date in steps.last { $0.from <= date } }
+            return (step ?? first).accountUuid
+        }
+        return u.accountUuid ?? ownersBySession[Self.mainSession(of: path)]?.last?.accountUuid ?? ""
+    }
+
     /// Flux FSEvents, changement de jour UTC. Renvoie le préfixe du jour et le
     /// début du jour local (pré-filtre mtime volontairement permissif : minuit local
     /// ≤ début du jour UTC en CEST ; le filtre fin se fait sur le préfixe de timestamp).
@@ -325,6 +359,7 @@ nonisolated final class TodayTokensCache: @unchecked Sendable {
         if prefix != dayPrefix {
             dayPrefix = prefix
             files.removeAll()
+            ownersBySession.removeAll()
             dirtyPaths.removeAll()
             pulseOutput.removeAll()
             needsFullWalk = true
@@ -348,12 +383,10 @@ nonisolated final class TodayTokensCache: @unchecked Sendable {
     private func processLocked(_ candidates: Set<String>, prefix: String, todayStart: Date, now: Date) -> Int {
         var reparsed = 0
         let horizon = pulseHorizon(now)
-        // Sessions principales d'abord : un sous-agent prend le compte (ligne
-        // session-owner) de sa session parente, qui doit donc être déjà lue.
-        let ordered: [String] = Array(candidates).sorted { a, b in
-            !a.contains("/subagents/") && b.contains("/subagents/")
-        }
-        for path in ordered {
+        // Tout lire avant d'alimenter la pulsation : le compte d'un sous-agent ou d'une
+        // ligne recopiée est celui d'une autre session, qui doit donc être déjà lue.
+        var parsed: [(path: String, calls: [ParsedCall])] = []
+        for path in candidates.sorted() {
             guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
                   let size = (attrs[.size] as? NSNumber)?.uint64Value,
                   let mtime = attrs[.modificationDate] as? Date else {
@@ -377,12 +410,21 @@ nonisolated final class TodayTokensCache: @unchecked Sendable {
             state.size = size
             state.mtime = mtime
             files[path] = state
+            if !path.contains("/subagents/"), !state.ownerSteps.isEmpty {
+                ownersBySession[Self.mainSession(of: path)] = state.ownerSteps
+            }
             reparsed += 1
             if state.cwd != nil || state.title != nil {
                 let info = PulseSessionInfo(cwd: state.cwd, title: state.title)
                 if pulseSessions[path] != info { pulseSessions[path] = info }
             }
-            if !calls.isEmpty { recordPulse(calls, path: path, horizon: horizon) }
+            if !calls.isEmpty { parsed.append((path, calls)) }
+        }
+        // Appels d'origine d'abord : leurs copies sont alors ignorées comme doublons.
+        for copies in [false, true] {
+            for (path, calls) in parsed {
+                recordPulse(calls.filter { $0.usage.isCopy == copies }, path: path, horizon: horizon)
+            }
         }
         return reparsed
     }
@@ -390,7 +432,6 @@ nonisolated final class TodayTokensCache: @unchecked Sendable {
     /// Dédup globale (input une fois, sortie au maximum, comme le compteur du jour) ;
     /// seuls les appels terminés dans la fenêtre de rétention deviennent des événements.
     private func recordPulse(_ calls: [ParsedCall], path: String, horizon: Date) {
-        var parentOwner: String?? = nil   // résolu à la demande (sous-agent → session parente)
         let session: String
         if let range = path.range(of: "/subagents/") {
             session = String(path[..<range.lowerBound]) + ".jsonl"
@@ -412,21 +453,10 @@ nonisolated final class TodayTokensCache: @unchecked Sendable {
             var start = call.start ?? call.end
             if start > call.end { start = call.end }
             start = max(start, call.end.addingTimeInterval(-Self.pulseMaxCallDuration))
-            var uuid = call.usage.accountUuid
-            if uuid == nil {
-                if parentOwner == nil {
-                    if let range = path.range(of: "/subagents/") {
-                        parentOwner = .some(files[String(path[..<range.lowerBound]) + ".jsonl"]?.owner)
-                    } else {
-                        parentOwner = .some(nil)
-                    }
-                }
-                uuid = parentOwner ?? nil
-            }
             let u = call.usage
             let isDelta = previous != nil
             pulseEvents.append(PulseEvent(
-                start: start, end: call.end, tokens: tokens, accountUuid: uuid ?? "",
+                start: start, end: call.end, tokens: tokens, accountUuid: accountUuid(of: u, path: path),
                 session: session, agent: path, isSubagent: isSubagent, model: u.model,
                 input: isDelta ? 0 : u.input, write5m: isDelta ? 0 : u.write5m,
                 write1h: isDelta ? 0 : u.write1h, read: isDelta ? 0 : u.read,
@@ -459,11 +489,14 @@ nonisolated final class TodayTokensCache: @unchecked Sendable {
     /// Renvoie les appels du jour nouveaux pour ce fichier (ou dont la sortie a augmenté).
     private static func parseTail(path: String, from state: inout FileState, todayPrefix: String) -> [ParsedCall] {
         var calls: [ParsedCall] = []
+        let session = mainSession(of: path)
+        let isSubagent = path.contains("/subagents/")
         state.parsedOffset = JSONLReader.forEachLine(inFile: path, from: state.parsedOffset) { line in
             if JSONLReader.contains(line, "\"session-owner\""),
                let obj = JSONLReader.jsonObject(from: line),
                obj["type"] as? String == "session-owner" {
                 state.owner = obj["accountUuid"] as? String
+                state.pendingOwner = state.owner
                 return
             }
             guard JSONLReader.contains(line, "\"assistant\""), JSONLReader.contains(line, "\"usage\"") else {
@@ -471,7 +504,10 @@ nonisolated final class TodayTokensCache: @unchecked Sendable {
                 // Les lignes attachment/progress, écrites après la requête, ne comptent pas.
                 switch firstType(line) {
                 case "user", "api-request":
-                    if let ts = topLevelTimestamp(line) { state.lastTimestamp = ts }
+                    if let ts = topLevelTimestamp(line) {
+                        state.lastTimestamp = ts
+                        state.recordOwner(at: ts)
+                    }
                     if state.cwd == nil { state.cwd = JSONLReader.stringValue(in: line, after: "\"cwd\":\"") }
                 case "ai-title":
                     if let obj = JSONLReader.jsonObject(from: line),
@@ -498,7 +534,10 @@ nonisolated final class TodayTokensCache: @unchecked Sendable {
             }
             let end = parseISO(timestamp)
             let callStart = state.lastTimestamp
-            if let end { state.lastTimestamp = end }
+            if let end {
+                state.lastTimestamp = end
+                state.recordOwner(at: end)
+            }
 
             let key: String
             if let mid = message["id"] as? String {
@@ -520,6 +559,8 @@ nonisolated final class TodayTokensCache: @unchecked Sendable {
                 let byTTL = usage["cache_creation"] as? [String: Any]
                 let write1h = byTTL?["ephemeral_1h_input_tokens"] as? Int ?? 0
                 let serverTools = usage["server_tool_use"] as? [String: Any]
+                let copiedFrom = (obj["forkedFrom"] as? [String: Any])?["sessionId"] as? String
+                let source = copiedFrom ?? (isSubagent ? obj["sessionId"] as? String : nil)
                 state.usage[key] = Usage(
                     model: model,
                     input: usage["input_tokens"] as? Int ?? 0,
@@ -529,7 +570,10 @@ nonisolated final class TodayTokensCache: @unchecked Sendable {
                     output: output,
                     webSearches: serverTools?["web_search_requests"] as? Int ?? 0,
                     fast: usage["speed"] as? String == "fast",
-                    accountUuid: state.owner
+                    accountUuid: state.owner,
+                    sourceSession: source,
+                    isCopy: source.map { $0 != session } ?? false,
+                    date: end
                 )
                 if let end, let u = state.usage[key] {
                     calls.append(ParsedCall(key: key, usage: u, start: callStart, end: end))
